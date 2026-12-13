@@ -216,9 +216,12 @@ function createDashboardServer(appController) {
 
   app.post(
     '/api/zerodha/login',
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
       try {
-        const out = await appController.initiateZerodhaMcpLogin();
+        const host = req.get?.('host');
+        const proto = req.protocol || 'http';
+        const redirectUri = host ? `${proto}://${host}/api/zerodha/callback` : undefined;
+        const out = await appController.initiateZerodhaMcpLogin(redirectUri);
         res.json(out);
       } catch (err) {
         const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
@@ -228,6 +231,40 @@ function createDashboardServer(appController) {
           loginUrl: err?.loginUrl || undefined,
         });
       }
+    })
+  );
+
+  app.get(
+    '/api/zerodha/callback',
+    asyncHandler(async (req, res) => {
+      const { code, state, error, error_description: errorDesc } = req.query;
+      if (error) {
+        return res
+          .status(400)
+          .send(
+            `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:sans-serif;padding:40px">` +
+              `<h2 style="color:#FF3B5C">Zerodha Kite MCP Authorization Failed</h2>` +
+              `<p>${String(errorDesc || error)}</p>` +
+              `<a href="/app/settings" style="color:#19E58C">Return to Settings</a></body>`
+          );
+      }
+      if (!code) {
+        return res.status(400).send('Missing Zerodha MCP authorization code.');
+      }
+      const { profile } = await appController.completeZerodhaMcpOAuth(String(code), state ? String(state) : '');
+      const who = profile?.user_name || profile?.user_id || 'Zerodha User';
+      res.send(
+        `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:-apple-system,sans-serif;padding:40px">` +
+          `<h2 style="color:#19E58C">Zerodha Kite MCP Connected</h2>` +
+          `<p>Signed in as <strong>${who}</strong>.</p>` +
+          `<p>Live quotes, historical candles &amp; MCP polling are now active on your local terminal.</p>` +
+          `<div style="margin-top:20px;display:flex;gap:12px">` +
+            `<a href="/app/orderblock" style="padding:10px 16px;background:#19E58C;color:#04060A;font-weight:700;border-radius:8px;text-decoration:none">Open Order Block Terminal</a>` +
+            `<a href="/app/settings" style="padding:10px 16px;border:1px solid #2A3444;color:#EEF3FA;border-radius:8px;text-decoration:none">Back to Settings</a>` +
+          `</div>` +
+          `<script>setTimeout(function(){ window.location.href = '/app/orderblock'; }, 1600);</script>` +
+        `</body>`
+      );
     })
   );
 

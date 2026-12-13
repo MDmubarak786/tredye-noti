@@ -245,12 +245,17 @@ class McpTransportClient extends EventEmitter {
 
       if (res.status === 401 || res.status === 403) {
         const parsedErr = tryParseJsonPayload(bodyText);
+        const wwwAuth = res.headers?.get?.('www-authenticate') || '';
+        const rmMatch = /resource_metadata="([^"]+)"/i.exec(wwwAuth);
         const msg =
           parsedErr?.error?.message ||
           parsedErr?.message ||
+          (bodyText && bodyText.length < 200 ? bodyText.trim() : '') ||
           `Zerodha MCP authentication required (HTTP ${res.status})`;
         const err = new Error(msg);
         err.status = res.status;
+        if (wwwAuth) err.wwwAuthenticate = wwwAuth;
+        if (rmMatch?.[1]) err.resourceMetadataUrl = rmMatch[1];
         const loginUrl = extractFirstUrl(bodyText);
         if (loginUrl) err.loginUrl = loginUrl;
         throw err;

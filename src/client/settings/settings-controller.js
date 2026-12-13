@@ -606,6 +606,11 @@
           return;
         }
         if (data.loginUrl) {
+          if (data.authMode === 'oauth2') {
+            setFormStatus(zerodhaStatusMsg, 'Redirecting to Zerodha Kite MCP OAuth login…', 'ok');
+            window.location.href = data.loginUrl;
+            return;
+          }
           window.open?.(data.loginUrl, '_blank', 'noopener');
           setFormStatus(
             zerodhaStatusMsg,

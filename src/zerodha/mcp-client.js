@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { AggressorTracker } = require('../engine/aggressor');
 const { decodeJwtClaims, isJwtExpired, normalizeBearerToken } = require('../upstox/jwt');
 const { IST_OFFSET_MS, istDateStr, computeOrderBookStats } = require('../market/quote-utils');
@@ -130,6 +131,14 @@ class ZerodhaMcpClient {
         ? options.accessToken
         : process.env.ZERODHA_ACCESS_TOKEN || process.env.ZERODHA_MCP_TOKEN || ''
     );
+    this.redirectUri = (
+      options.redirectUri !== undefined
+        ? options.redirectUri
+        : process.env.ZERODHA_REDIRECT_URI || `http://localhost:${process.env.PORT || 4600}/api/zerodha/callback`
+    ).trim();
+    this.oauthClientId = (options.oauthClientId || '').trim();
+    this.tokenExpiresAt = 0;
+    this._pendingOAuth = new Map();
     this.sessionId = (
       options.sessionId !== undefined
         ? options.sessionId
@@ -216,6 +225,8 @@ class ZerodhaMcpClient {
       const rawAccess = normalizeBearerToken(raw?.accessToken || '');
       if (rawAccess && !this.accessToken) this.accessToken = rawAccess;
       if (raw?.sessionId && !this.sessionId) this.sessionId = String(raw.sessionId);
+      if (raw?.oauthClientId && !this.oauthClientId) this.oauthClientId = String(raw.oauthClientId);
+      if (raw?.tokenExpiresAt) this.tokenExpiresAt = Number(raw.tokenExpiresAt);
       if (raw?.sessionAuthenticated && !this.authFailed) {
         this.sessionAuthenticated = true;
       }
@@ -237,6 +248,8 @@ class ZerodhaMcpClient {
           {
             accessToken: this.accessToken || undefined,
             sessionId: this.transport?.sessionId || this.sessionId || undefined,
+            oauthClientId: this.oauthClientId || undefined,
+            tokenExpiresAt: this.tokenExpiresAt || undefined,
             sessionAuthenticated: Boolean(this.sessionAuthenticated),
             tokenSource: this.tokenSource || undefined,
             userProfile: this.userProfile || undefined,
@@ -255,6 +268,7 @@ class ZerodhaMcpClient {
   clearToken() {
     this.accessToken = '';
     this.sessionId = '';
+    this.tokenExpiresAt = 0;
     this.sessionAuthenticated = false;
     this.tokenSource = '';
     this.authFailed = false;
@@ -364,8 +378,8 @@ class ZerodhaMcpClient {
     }
 
     const claims = token ? decodeJwtClaims(token) : null;
-    const expMs = claims?.expMs || null;
-    const expired = expMs !== null ? isJwtExpired(token) : false;
+    const expMs = claims?.expMs || (this.tokenExpiresAt > 0 ? this.tokenExpiresAt : null);
+    const expired = expMs !== null ? (claims?.expMs ? isJwtExpired(token) : Date.now() >= expMs) : false;
     const remainingMs = expMs !== null ? Math.max(0, expMs - Date.now()) : null;
 
     return {
@@ -438,7 +452,195 @@ class ZerodhaMcpClient {
     throw new Error('Call Zerodha MCP login first to obtain a Kite authorization URL.');
   }
 
-  async initiateLogin() {
+  async discoverOAuthMetadata(resourceMetadataUrl = '') {
+    const mcpBase = new URL(this.mcpUrl);
+    const prUrl = resourceMetadataUrl || `${mcpBase.origin}/.well-known/oauth-protected-resource`;
+
+    let resource = this.mcpUrl;
+    let authServerOrigin = mcpBase.origin;
+    let scopes = ['default'];
+
+    try {
+      const prRes = await fetch(prUrl, { headers: { Accept: 'application/json' } });
+      if (prRes.ok) {
+        const pr = await prRes.json();
+        if (pr?.resource) resource = String(pr.resource);
+        if (Array.isArray(pr?.authorization_servers) && pr.authorization_servers[0]) {
+          authServerOrigin = String(pr.authorization_servers[0]).replace(/\/+$/, '');
+        }
+        if (Array.isArray(pr?.scopes_supported) && pr.scopes_supported.length) {
+          scopes = pr.scopes_supported.map(String);
+        }
+      }
+    } catch {
+      // fall back to authServerOrigin defaults
+    }
+
+    const asRes = await fetch(`${authServerOrigin}/.well-known/oauth-authorization-server`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!asRes.ok) {
+      throw new Error(`Failed to load Zerodha MCP OAuth metadata (HTTP ${asRes.status})`);
+    }
+    const asMeta = await asRes.json();
+    if (!asMeta?.authorization_endpoint || !asMeta?.token_endpoint) {
+      throw new Error('Zerodha MCP OAuth metadata is missing authorization_endpoint or token_endpoint');
+    }
+    return {
+      resource,
+      scopes,
+      issuer: asMeta.issuer || authServerOrigin,
+      authorizationEndpoint: asMeta.authorization_endpoint,
+      tokenEndpoint: asMeta.token_endpoint,
+      registrationEndpoint: asMeta.registration_endpoint || '',
+      codeChallengeMethods: asMeta.code_challenge_methods_supported || ['S256'],
+    };
+  }
+
+  async registerOAuthClient(meta, redirectUri) {
+    if (this.oauthClientId && this._registeredRedirectUri === redirectUri) {
+      return this.oauthClientId;
+    }
+    if (!meta.registrationEndpoint) {
+      throw new Error('Zerodha MCP server does not advertise a dynamic client registration endpoint');
+    }
+
+    const res = await fetch(meta.registrationEndpoint, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        client_name: 'Tredye Flow Alerts',
+        redirect_uris: [redirectUri],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.client_id) {
+      throw new Error(
+        json?.error_description || json?.error || `Zerodha MCP client registration failed (HTTP ${res.status})`
+      );
+    }
+    this.oauthClientId = String(json.client_id);
+    this._registeredRedirectUri = redirectUri;
+    this.saveToken();
+    return this.oauthClientId;
+  }
+
+  async startOAuthFlow({ redirectUri = this.redirectUri, resourceMetadataUrl = '' } = {}) {
+    const meta = await this.discoverOAuthMetadata(resourceMetadataUrl);
+    const clientId = await this.registerOAuthClient(meta, redirectUri);
+
+    const state = crypto.randomBytes(16).toString('hex');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    this._pendingOAuth.set(state, {
+      state,
+      codeVerifier,
+      redirectUri,
+      clientId,
+      tokenEndpoint: meta.tokenEndpoint,
+      resource: meta.resource,
+      createdAt: Date.now(),
+    });
+    // Prune stale pending flows older than 15 minutes
+    for (const [k, v] of this._pendingOAuth) {
+      if (Date.now() - v.createdAt > 15 * 60 * 1000) this._pendingOAuth.delete(k);
+    }
+
+    const url = new URL(meta.authorizationEndpoint);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set('code_challenge', codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    url.searchParams.set('state', state);
+    if (meta.scopes?.length) url.searchParams.set('scope', meta.scopes.join(' '));
+    if (meta.resource) url.searchParams.set('resource', meta.resource);
+
+    this.loginUrl = url.toString();
+    return { authMode: 'oauth2', loginUrl: this.loginUrl, state };
+  }
+
+  async exchangeOAuthCode(code, state) {
+    if (!code) throw new Error('Authorization code is required');
+    const pending = state ? this._pendingOAuth.get(String(state)) : null;
+    if (!pending) {
+      throw new Error('OAuth state expired or unknown — please click "Login via Kite MCP" again.');
+    }
+    this._pendingOAuth.delete(String(state));
+
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: String(code).trim(),
+      redirect_uri: pending.redirectUri,
+      client_id: pending.clientId,
+      code_verifier: pending.codeVerifier,
+    });
+    if (pending.resource) body.set('resource', pending.resource);
+
+    const res = await fetch(pending.tokenEndpoint, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: body.toString(),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.access_token) {
+      const msg =
+        json?.error_description || json?.error || `Zerodha MCP OAuth token exchange failed (HTTP ${res.status})`;
+      this.lastError = msg;
+      throw new Error(msg);
+    }
+
+    this.accessToken = normalizeBearerToken(json.access_token);
+    this.tokenExpiresAt = json.expires_in ? Date.now() + Number(json.expires_in) * 1000 : 0;
+    this.sessionAuthenticated = true;
+    this.authFailed = false;
+    this.loginUrl = '';
+    this.issuedAt = Date.now();
+    this.tokenSource = 'mcp_oauth2';
+    this.lastError = null;
+    this.transport.setAccessToken(this.accessToken);
+
+    try {
+      await this.transport.ensureInitialized(true);
+    } catch (err) {
+      if ((err.status === 401 || err.status === 403 || err.resourceMetadataUrl) && !err.loginUrl) {
+        try {
+          const flow = await this.startOAuthFlow({
+            redirectUri: this.redirectUri,
+            resourceMetadataUrl: err.resourceMetadataUrl || '',
+          });
+          err.loginUrl = flow.loginUrl;
+        } catch {
+          // keep original 401 error
+        }
+      }
+      throw err;
+    }
+    const tools = this.transport.getToolNames();
+    if (tools.includes('get_profile')) {
+      try {
+        const prof = await this._callTool(['get_profile'], {});
+        if (prof && typeof prof === 'object') this.userProfile = prof.data || prof;
+      } catch {
+        // profile fetch is optional
+      }
+    }
+    this.sessionId = this.transport.sessionId || this.sessionId;
+    this.saveToken();
+    return this.userProfile || { authenticated: true };
+  }
+
+  async initiateLogin(redirectUri = this.redirectUri) {
     if (!this.isConfigured()) {
       throw new Error('Zerodha MCP URL or command must be configured first');
     }
@@ -450,7 +652,7 @@ class ZerodhaMcpClient {
       if (url) {
         this.loginUrl = url;
         this.sessionId = this.transport.sessionId || this.sessionId;
-        return url;
+        return { authMode: 'mcp_tool', loginUrl: url };
       }
       // If login returned profile/already authenticated without URL
       if (res && (res.user_id || res.authenticated || /already\s+logged\s+in/i.test(rawText))) {
@@ -460,18 +662,24 @@ class ZerodhaMcpClient {
         this.tokenSource = 'mcp_oauth';
         if (res.user_id) this.userProfile = res;
         this.saveToken();
-        return null;
+        return { authMode: 'mcp_tool', loginUrl: null };
       }
     } catch (err) {
+      if (err.status === 401 || err.status === 403 || err.resourceMetadataUrl) {
+        return this.startOAuthFlow({
+          redirectUri,
+          resourceMetadataUrl: err.resourceMetadataUrl || '',
+        });
+      }
       if (err.loginUrl) {
         this.loginUrl = err.loginUrl;
-        return err.loginUrl;
+        return { authMode: 'mcp_tool', loginUrl: err.loginUrl };
       }
       if (!this.apiKey) throw err;
     }
     const fallbackUrl = this.getAuthUrl();
     this.loginUrl = fallbackUrl;
-    return fallbackUrl;
+    return { authMode: 'mcp_tool', loginUrl: fallbackUrl };
   }
 
   async _callTool(candidates, argsOrBuilder) {
@@ -527,7 +735,22 @@ class ZerodhaMcpClient {
       this.transport.setAccessToken(clean);
     }
 
-    await this.transport.ensureInitialized(true);
+    try {
+      await this.transport.ensureInitialized(true);
+    } catch (err) {
+      if ((err.status === 401 || err.status === 403 || err.resourceMetadataUrl) && !err.loginUrl) {
+        try {
+          const flow = await this.startOAuthFlow({
+            redirectUri: this.redirectUri,
+            resourceMetadataUrl: err.resourceMetadataUrl || '',
+          });
+          err.loginUrl = flow.loginUrl;
+        } catch {
+          // keep original 401 error
+        }
+      }
+      throw err;
+    }
     const tools = this.transport.getToolNames();
     let user = null;
 

@@ -55,7 +55,10 @@ class TredyeFlowService {
     )
       .trim()
       .toLowerCase();
-    if (requestedProvider === 'zerodha_mcp' || requestedProvider === 'zerodha-mcp' || requestedProvider === 'zerodha') {
+    if (
+      (requestedProvider === 'zerodha_mcp' || requestedProvider === 'zerodha-mcp' || requestedProvider === 'zerodha') &&
+      (!this.demoMode || options.marketProvider || this.zerodhaMcp.isConnected())
+    ) {
       this.marketProvider = 'zerodha_mcp';
     } else if (requestedProvider === 'upstox') {
       this.marketProvider = 'upstox';
@@ -1363,15 +1366,33 @@ class TredyeFlowService {
     return { ok: true, status: this.zerodhaMcp.getStatus(), marketProvider: this.marketProvider };
   }
 
-  async initiateZerodhaMcpLogin() {
-    const loginUrl = await this.zerodhaMcp.initiateLogin();
+  async initiateZerodhaMcpLogin(redirectUri) {
+    const res = await this.zerodhaMcp.initiateLogin(redirectUri);
     this.broadcast('state', this.getPublicState());
     return {
       ok: true,
-      loginUrl,
+      authMode: res?.authMode || 'mcp_tool',
+      loginUrl: res?.loginUrl || null,
       connected: this.zerodhaMcp.isConnected(),
       status: this.zerodhaMcp.getStatus(),
     };
+  }
+
+  async completeZerodhaMcpOAuth(code, state, { activate = true } = {}) {
+    const profile = await this.zerodhaMcp.exchangeOAuthCode(code, state);
+    const envUpdates = {};
+    if (this.zerodhaMcp.accessToken) envUpdates.ZERODHA_ACCESS_TOKEN = this.zerodhaMcp.accessToken;
+    if (this.zerodhaMcp.sessionId) envUpdates.ZERODHA_MCP_SESSION_ID = this.zerodhaMcp.sessionId;
+    if (Object.keys(envUpdates).length) this._saveEnv(envUpdates);
+
+    if (activate && this.marketProvider !== 'zerodha_mcp') {
+      this.setMarketProvider('zerodha_mcp');
+    } else if (!this.dryRun) {
+      await this.runPollCycle({ manual: true });
+      this.ensureUpstoxWebSocket().catch(() => {});
+    }
+    this.broadcast('state', this.getPublicState());
+    return { profile, status: this.zerodhaMcp.getStatus(), marketProvider: this.marketProvider };
   }
 
   async verifyAndSaveZerodhaMcpSession(rawToken = '', { activate = true } = {}) {

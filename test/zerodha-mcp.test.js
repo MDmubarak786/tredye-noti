@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 const {
   McpTransportClient,
@@ -537,6 +538,179 @@ test('Zerodha MCP endpoints, OAuth login flow, provider switching, and live poll
     if (server) await new Promise(resolve => server.close(resolve));
     if (svc?.store) svc.store.close();
     await mockMcp.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Zerodha MCP OAuth 2.1 flow handles HTTP 401 WWW-Authenticate, DCR, PKCE S256, and /api/zerodha/callback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodha-mcp-oauth2-'));
+  const envPath = path.join(tmpDir, '.env');
+  let registeredClientId = '';
+  let lastChallenge = '';
+  const issuedToken = 'mcp-oauth2-bearer-token-999';
+
+  const oauthMcpServer = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const origin = `http://${req.headers.host}`;
+
+    if (reqUrl.pathname === '/.well-known/oauth-protected-resource') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          authorization_servers: [origin],
+          bearer_methods_supported: ['header'],
+          resource: `${origin}/mcp`,
+          scopes_supported: ['default'],
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/.well-known/oauth-authorization-server') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          issuer: origin,
+          authorization_endpoint: `${origin}/authorize`,
+          token_endpoint: `${origin}/token`,
+          registration_endpoint: `${origin}/register`,
+          code_challenge_methods_supported: ['S256'],
+          grant_types_supported: ['authorization_code'],
+          response_types_supported: ['code'],
+          token_endpoint_auth_methods_supported: ['none'],
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/register' && req.method === 'POST') {
+      const parsed = JSON.parse(body);
+      assert.equal(parsed.token_endpoint_auth_method, 'none');
+      registeredClientId = 'dcr-client-42';
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ client_id: registeredClientId }));
+      return;
+    }
+
+    if (reqUrl.pathname === '/token' && req.method === 'POST') {
+      const form = new URLSearchParams(body);
+      assert.equal(form.get('grant_type'), 'authorization_code');
+      assert.equal(form.get('code'), 'auth-code-abc');
+      assert.equal(form.get('client_id'), registeredClientId);
+      const verifier = form.get('code_verifier');
+      const expectedChallenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+      assert.equal(expectedChallenge, lastChallenge);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: issuedToken, token_type: 'Bearer', expires_in: 3600 }));
+      return;
+    }
+
+    if (reqUrl.pathname === '/mcp') {
+      if (req.headers.authorization !== `Bearer ${issuedToken}`) {
+        res.writeHead(401, {
+          'Content-Type': 'text/plain',
+          'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+        });
+        res.end('no bearer token');
+        return;
+      }
+
+      const rpc = JSON.parse(body);
+      if (rpc.method === 'initialize') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'oauth-sess-1' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }));
+        return;
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (rpc.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { tools: [{ name: 'get_profile', inputSchema: {} }] },
+          })
+        );
+        return;
+      }
+      if (rpc.method === 'tools/call' && rpc.params?.name === 'get_profile') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { content: [{ type: 'text', text: '{"user_id":"OAUTH1","user_name":"Hosted MCP User"}' }] },
+          })
+        );
+        return;
+      }
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(resolve => oauthMcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpBase = `http://127.0.0.1:${oauthMcpServer.address().port}`;
+  let server;
+  let svc;
+
+  try {
+    svc = new TredyeFlowService({
+      demo: true,
+      dryRun: true,
+      dbPath: path.join(tmpDir, 'flow.sqlite'),
+      envPath,
+      zerodhaMcp: {
+        mcpUrl: `${mcpBase}/mcp`,
+        useMcpInstrumentsOnly: true,
+        tokenFile: path.join(tmpDir, 'zerodha-token.json'),
+        instrumentsFile: path.join(tmpDir, 'zerodha-instruments.json'),
+      },
+    });
+    const created = createDashboardServer(svc);
+    server = created.server;
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const appBase = `http://127.0.0.1:${server.address().port}`;
+
+    // Login triggers 401 -> OAuth protected resource discovery -> DCR -> PKCE authorize URL
+    const loginRes = await fetch(`${appBase}/api/zerodha/login`, { method: 'POST' });
+    assert.equal(loginRes.status, 200);
+    const loginJson = await loginRes.json();
+    assert.equal(loginJson.authMode, 'oauth2');
+
+    const authUrl = new URL(loginJson.loginUrl);
+    assert.equal(authUrl.origin, mcpBase);
+    assert.equal(authUrl.pathname, '/authorize');
+    assert.equal(authUrl.searchParams.get('client_id'), 'dcr-client-42');
+    assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+    assert.equal(authUrl.searchParams.get('redirect_uri'), `${appBase}/api/zerodha/callback`);
+    lastChallenge = authUrl.searchParams.get('code_challenge');
+    const state = authUrl.searchParams.get('state');
+
+    // Simulate Kite redirecting back to /api/zerodha/callback
+    const cbRes = await fetch(`${appBase}/api/zerodha/callback?code=auth-code-abc&state=${encodeURIComponent(state)}`);
+    assert.equal(cbRes.status, 200);
+    const cbHtml = await cbRes.text();
+    assert.match(cbHtml, /Hosted MCP User/);
+
+    assert.equal(svc.zerodhaMcp.isConnected(), true);
+    assert.equal(svc.marketProvider, 'zerodha_mcp');
+    const envText = fs.readFileSync(envPath, 'utf8');
+    assert.ok(envText.includes(`ZERODHA_ACCESS_TOKEN=${issuedToken}`));
+    assert.ok(envText.includes('MARKET_DATA_PROVIDER=zerodha_mcp'));
+  } finally {
+    svc?.zerodhaMcp?.stopWebSocket();
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (svc?.store) svc.store.close();
+    await new Promise(resolve => oauthMcpServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
