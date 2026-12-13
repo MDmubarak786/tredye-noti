@@ -8,6 +8,7 @@ const { loadDefaultConfig } = require('../config/defaults');
 const { getMarketStatus } = require('../market/hours');
 const { TredyeClient } = require('../tredye/client');
 const { UpstoxClient, normalizeBearerToken, decodeJwtClaims } = require('../upstox/client');
+const { ZerodhaMcpClient } = require('../zerodha/mcp-client');
 const { scoreAndRankUniverse, trailingRangePct } = require('../engine/flow');
 const { locateActionableOB } = require('../engine/orderblocks');
 const { compactIntradayPath } = require('../engine/intraday-path');
@@ -47,6 +48,22 @@ class TredyeFlowService {
 
     this.client = new TredyeClient();
     this.upstox = new UpstoxClient(options.upstox);
+    this.zerodhaMcp = new ZerodhaMcpClient(options.zerodhaMcp);
+    const envProvider = String(process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
+    const requestedProvider = String(
+      options.marketProvider || envProvider || savedCfg?.marketProvider || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (requestedProvider === 'zerodha_mcp' || requestedProvider === 'zerodha-mcp' || requestedProvider === 'zerodha') {
+      this.marketProvider = 'zerodha_mcp';
+    } else if (requestedProvider === 'upstox') {
+      this.marketProvider = 'upstox';
+    } else if (!this.upstox.isConnected() && this.zerodhaMcp.isConnected()) {
+      this.marketProvider = 'zerodha_mcp';
+    } else {
+      this.marketProvider = 'upstox';
+    }
     this.signals = new SignalEngine({ db: this.store });
 
     this.state = {
@@ -121,6 +138,31 @@ class TredyeFlowService {
     }
   }
 
+  getBrokerClient() {
+    return this.marketProvider === 'zerodha_mcp' ? this.zerodhaMcp : this.upstox;
+  }
+
+  _brokerSourceTags() {
+    if (this.marketProvider === 'zerodha_mcp') {
+      return {
+        live: 'ZERODHA_MCP_LIVE',
+        fut: 'ZERODHA_MCP_FUT',
+        aggr: 'ZERODHA_MCP_AGGRESSOR',
+        tape: 'ZERODHA_MCP_TAPE',
+      };
+    }
+    return {
+      live: 'UPSTOX_LIVE',
+      fut: 'UPSTOX_FUT',
+      aggr: 'UPSTOX_AGGRESSOR',
+      tape: 'UPSTOX_TAPE',
+    };
+  }
+
+  isLiveSourceMode(mode = this.state.sourceMode) {
+    return mode === 'LIVE' || mode === 'UPSTOX_LIVE' || mode === 'ZERODHA_MCP_LIVE';
+  }
+
   /**
    * Daily OI history for each stock's near + next-month futures, so live OI can be compared with the
    * previous session's close. One request per contract (about 3 weeks of daily candles), once per
@@ -128,7 +170,8 @@ class TredyeFlowService {
    * After the close it is fetched again (hourly) until the session's own official close OI appears.
    */
   async seedFuturesOi(symbols) {
-    if (this.seedingFutOi || this.seedingLivePaths || !this.upstox?.isConnected() || Date.now() < this.seedRetryAt) return;
+    const broker = this.getBrokerClient();
+    if (this.seedingFutOi || this.seedingLivePaths || !broker?.isConnected() || Date.now() < this.seedRetryAt) return;
     this.loadFuturesOi();
     const day = this.futOi.day;
     const from = new Date(Date.parse(`${day}T00:00:00Z`) - 21 * 86400000).toISOString().slice(0, 10);
@@ -136,7 +179,7 @@ class TredyeFlowService {
     const closed = !sessionLive(now);
     const todo = [];
     for (const sym of symbols) {
-      for (const f of this.upstox.activeFutures(sym, now)) {
+      for (const f of broker.activeFutures(sym, now)) {
         const s = this.futOi.byKey[f.key];
         const awaitingClose = closed && s && !s.some(r => r.d === day) && now - (this.futOi.at[f.key] || 0) > 3600000;
         if (!s || awaitingClose) todo.push(f.key);
@@ -148,7 +191,7 @@ class TredyeFlowService {
     try {
       for (const key of todo) {
         try {
-          const candles = await this.upstox.fetchDailyCandlesByKey(key, from, day);
+          const candles = await broker.fetchDailyCandlesByKey(key, from, day);
           // the session's own close OI only counts once the session is over (never a partial day)
           this.futOi.byKey[key] = dailyOiSeries(candles || []).filter(r => closed || r.d !== day);
           this.futOi.at[key] = Date.now();
@@ -175,14 +218,16 @@ class TredyeFlowService {
    */
   applyLiveOi(stocks) {
     this.loadFuturesOi();
+    const broker = this.getBrokerClient();
+    const tags = this._brokerSourceTags();
     const now = Date.now();
     const day = this.futOi.day;
     const asof = this.state.orderflowMeta?.asof ? this.state.orderflowMeta.asof * 1000 : 0;
     const tredyeCurrent = Boolean(asof) && istDay(asof) === day;
     let n = 0;
     for (const s of stocks) {
-      const contracts = this.upstox?.activeFutures?.(s.symbol, now) || [];
-      const live = contracts.length ? this.upstox.liveFuturesOi(s.symbol, now) : null;
+      const contracts = broker?.activeFutures?.(s.symbol, now) || [];
+      const live = contracts.length ? broker.liveFuturesOi(s.symbol, now) : null;
       const v = stockOi({ contracts, seriesByKey: this.futOi.byKey, live, day, priceChgPct: s.chg_pct });
       if (v) {
         s.doi = v.oiChgPct;
@@ -190,9 +235,9 @@ class TredyeFlowService {
         s.fut_oi = v.oi;
         s.fut_prev_oi = v.prevOi;
         s.fut_oi_kind = v.src;
-        s.oi_src = 'UPSTOX_FUT';
+        s.oi_src = tags.fut;
         n++;
-      } else if (s.oi_src === 'UPSTOX_FUT' || !tredyeCurrent) {
+      } else if (s.oi_src === 'UPSTOX_FUT' || s.oi_src === 'ZERODHA_MCP_FUT' || !tredyeCurrent) {
         // never mix: a stock that lost its live answer, or a stale Tredye value, shows no OI
         s.doi = null;
         s.buildup = null;
@@ -241,7 +286,8 @@ class TredyeFlowService {
    * (429) stops the run and the next try waits 2 minutes.
    */
   async seedLivePaths(symbols) {
-    if (this.seedingLivePaths || this.seedingFutOi || !this.upstox?.isConnected() || Date.now() < this.seedRetryAt) return;
+    const broker = this.getBrokerClient();
+    if (this.seedingLivePaths || this.seedingFutOi || !broker?.isConnected() || Date.now() < this.seedRetryAt) return;
     const now = Date.now();
     const day = sessionDay(now);
     const todo = symbols.filter(s => this.livePaths.needsRefresh(s, now));
@@ -251,7 +297,7 @@ class TredyeFlowService {
       for (const sym of todo) {
         try {
           // a request that did not throw succeeded; no candles (just after 09:15, or a missing day) is a valid answer
-          const candles = await this.upstox.fetchSessionCandles(sym, day, 'minutes', 1);
+          const candles = await broker.fetchSessionCandles(sym, day, 'minutes', 1);
           this.livePaths.seed(sym, candles || [], now);
         } catch (err) {
           if (err.status === 429 || err.status === 401) {
@@ -338,7 +384,10 @@ class TredyeFlowService {
       sourceMode: this.state.sourceMode,
       authStatus: this.state.authStatus,
       hasCredentials: this.client.hasCredentials(),
+      marketProvider: this.marketProvider,
+      broker: this.getBrokerClient().getStatus(),
       upstox: this.upstox.getStatus(),
+      zerodhaMcp: this.zerodhaMcp.getStatus(),
       lastError: this.state.lastError,
       lastPollAt: this.state.lastPollAt,
       nextPollAt: this.state.nextPollAt,
@@ -424,8 +473,9 @@ class TredyeFlowService {
         candleMap.set(sym, bars.map(t => ({ ts: t[0] * 1000, o: t[1], h: t[2], l: t[3], c: t[4], v: t[5] })));
       } else needFetch.push(sym);
     }
-    if (this.upstox?.isConnected() && needFetch.length > 0) {
-      const fetched = await this.upstox.fetchOneDayCandlesBatch(needFetch, 5, { concurrency: 4, ttlMs: 45000 });
+    const broker = this.getBrokerClient();
+    if (broker?.isConnected() && needFetch.length > 0) {
+      const fetched = await broker.fetchOneDayCandlesBatch(needFetch, 5, { concurrency: 4, ttlMs: 45000 });
       for (const [sym, bars] of fetched) candleMap.set(sym, bars);
     }
 
@@ -449,7 +499,7 @@ class TredyeFlowService {
       const isTop = idx < maxTop;
 
       const dirFlow = getDirectionalFlowMetrics(c, isBull);
-      const inst = this.upstox?.instrumentBySymbol?.get(c.symbol);
+      const inst = this.getBrokerClient()?.instrumentBySymbol?.get(c.symbol);
       const item = {
         s: c.symbol,
         n: c.name || c.symbol,
@@ -510,7 +560,7 @@ class TredyeFlowService {
           item.x = realX;
           // aggressor (trade-side) volume by price for the tile's buy/sell split; absent until
           // the live feed has classified volume for this symbol today
-          const ag = this.upstox?.aggressor?.profile?.(c.symbol, { bins: 48 });
+          const ag = this.getBrokerClient()?.aggressor?.profile?.(c.symbol, { bins: 48 });
           if (ag) item.x.a = ag;
         }
       }
@@ -597,9 +647,10 @@ class TredyeFlowService {
       }
     }
 
-    if (this.upstox.isConnected()) {
+    const broker = this.getBrokerClient();
+    if (broker.isConnected()) {
       try {
-        const upCandles = await this.upstox.fetchIntradayCandles(sym, 'minutes', 3);
+        const upCandles = await broker.fetchIntradayCandles(sym, 'minutes', 3);
         if (Array.isArray(upCandles) && upCandles.length > 0) {
           detail = { ...(detail || { symbol: sym }), candles: upCandles, candle_min: 3 };
           this.state.detailBySymbol.set(sym, detail);
@@ -677,19 +728,21 @@ class TredyeFlowService {
         this.state.stocksBySymbol.set(s.symbol, s);
       }
 
-      if (this.upstox.isConnected() && stocks.length > 0) {
+      const broker = this.getBrokerClient();
+      const tags = this._brokerSourceTags();
+      if (broker.isConnected() && stocks.length > 0) {
         try {
-          const quotes = await this.upstox.fetchQuotes(stocks.map(s => s.symbol));
+          const quotes = await broker.fetchQuotes(stocks.map(s => s.symbol));
           this.mergeUpstoxTicks(quotes);
           if (Object.keys(quotes).length > 0) {
-            this.state.sourceMode = 'UPSTOX_LIVE';
+            this.state.sourceMode = tags.live;
           }
-          if (!this.dryRun && !this.upstox.wsConnected) {
+          if (!this.dryRun && !broker.wsConnected) {
             this.ensureUpstoxWebSocket(stocks.map(s => s.symbol)).catch(() => {});
           }
         } catch (err) {
           if (err.status === 401) {
-            this.upstox.lastError = err.message;
+            broker.lastError = err.message;
           }
         }
       }
@@ -725,7 +778,7 @@ class TredyeFlowService {
       // tracking must run on today's tape.
       // keep the current session's tape complete: today's while it trades (and refreshed after the
       // close), else the last trading session's, fetched once if it was never saved
-      if (this.upstox?.isConnected()) {
+      if (broker?.isConnected()) {
         const syms = stocks.map(s => s.symbol);
         this.seedLivePaths(syms)
           .then(() => this.seedFuturesOi(syms))
@@ -736,7 +789,7 @@ class TredyeFlowService {
         const live = this.livePaths.candles(s.symbol, Date.now(), 3);
         if (live.length >= 2) {
           const d = this.state.detailBySymbol.get(s.symbol) || { symbol: s.symbol };
-          this.state.detailBySymbol.set(s.symbol, { ...d, candles: live, candle_min: 3, candleSource: 'UPSTOX_LIVE' });
+          this.state.detailBySymbol.set(s.symbol, { ...d, candles: live, candle_min: 3, candleSource: tags.live });
         }
       }
 
@@ -773,7 +826,7 @@ class TredyeFlowService {
       // the dashboard fresh, but pre-open, after-close, weekend and holiday data is stale: an alert
       // from it cannot be acted on, and it would also build confirmPolls streaks that fire the
       // moment the market opens. Demo / replay data is exempt so the demo works at any hour.
-      const isLiveData = this.state.sourceMode === 'LIVE' || this.state.sourceMode === 'UPSTOX_LIVE';
+      const isLiveData = this.isLiveSourceMode();
       const marketOpen = Boolean(getMarketStatus(new Date(this.now())).open);
       const alertsAllowed = !isLiveData || marketOpen;
       this.state.alertsPaused = alertsAllowed ? null : 'MARKET_CLOSED';
@@ -930,14 +983,16 @@ class TredyeFlowService {
       // buy_pct must be TRADE-side (aggressor) share, never the resting-book ratio, or it
       // duplicates `imb`. Prefer Upstox tick-classified aggressor %, once reliable; otherwise
       // keep the trade-based buy_pct from Tredye. Book ratio is kept for display only.
-      const aggr = this.upstox?.aggressor?.get(sym);
+      const broker = this.getBrokerClient();
+      const tags = this._brokerSourceTags();
+      const aggr = broker?.aggressor?.get(sym);
       if (aggr?.reliable) {
         s.buy_pct = aggr.buyPct;
-        s.buy_pct_src = 'UPSTOX_AGGRESSOR';
+        s.buy_pct_src = tags.aggr;
         s.aggr_coverage_pct = aggr.coveragePct;
       } else if (q.aggr_buy_pct !== null && q.aggr_buy_pct !== undefined) {
         s.buy_pct = q.aggr_buy_pct;
-        s.buy_pct_src = 'UPSTOX_AGGRESSOR';
+        s.buy_pct_src = tags.aggr;
       } else if (s.buy_pct !== undefined && s.buy_pct !== null && !s.buy_pct_src) {
         s.buy_pct_src = 'TREDYE';
       }
@@ -1053,8 +1108,9 @@ class TredyeFlowService {
   applyTapeFlow(stocks) {
     const asof = this.state.orderflowMeta?.asof ? this.state.orderflowMeta.asof * 1000 : 0;
     const now = Date.now();
-    this.state.flowSource = asof && istDay(asof) === sessionDay(now) ? 'TREDYE' : 'UPSTOX_TAPE';
-    if (this.state.flowSource !== 'UPSTOX_TAPE') return 0;
+    const tags = this._brokerSourceTags();
+    this.state.flowSource = asof && istDay(asof) === sessionDay(now) ? 'TREDYE' : tags.tape;
+    if (this.state.flowSource !== tags.tape) return 0;
     this.tapeFlowCache = this.tapeFlowCache || new Map();
     let n = 0;
     for (const s of stocks) {
@@ -1073,11 +1129,11 @@ class TredyeFlowService {
       s.poc = v.poc;
       s.cvd = v.cvd;
       if (!(Number(s.volume) >= v.volume)) s.volume = v.volume;
-      if (s.buy_pct_src !== 'UPSTOX_AGGRESSOR' && v.buyPct !== null) {
+      if (s.buy_pct_src !== tags.aggr && v.buyPct !== null) {
         s.buy_pct = v.buyPct;
-        s.buy_pct_src = 'UPSTOX_TAPE';
+        s.buy_pct_src = tags.tape;
       }
-      s.flow_src = 'UPSTOX_TAPE';
+      s.flow_src = tags.tape;
       n++;
     }
     return n;
@@ -1098,11 +1154,13 @@ class TredyeFlowService {
   }
 
   async ensureUpstoxWebSocket(symbols) {
-    if (!this.upstox.isConnected()) return false;
+    const broker = this.getBrokerClient();
+    const tags = this._brokerSourceTags();
+    if (!broker.isConnected()) return false;
     const syms = symbols || [...this.state.stocksBySymbol.keys()];
     if (syms.length === 0) return false;
 
-    return this.upstox.startWebSocket(syms, (ticks, marketStatus, extra) => {
+    return broker.startWebSocket(syms, (ticks, marketStatus, extra) => {
       if (extra?.futures) this.pendingFutTicks = true;
       const now = Date.now();
       for (const [sym, q] of Object.entries(ticks)) this.livePaths.tick(sym, q?.ltp, now, q?.volume);
@@ -1115,12 +1173,15 @@ class TredyeFlowService {
         const futMoved = this.pendingFutTicks;
         this.pendingFutTicks = false;
         if (this.mergeUpstoxTicks(batch) > 0 || futMoved) {
-          this.state.sourceMode = 'UPSTOX_LIVE';
+          this.state.sourceMode = tags.live;
           this.recomputeFromCurrentStocks();
           this.broadcast('upstox_tick', {
             ts: Date.now(),
             symbols: Object.keys(batch),
+            marketProvider: this.marketProvider,
+            broker: broker.getStatus(),
             upstox: this.upstox.getStatus(),
+            zerodhaMcp: this.zerodhaMcp.getStatus(),
           });
           this.broadcast('state', this.getPublicState());
         }
@@ -1220,6 +1281,125 @@ class TredyeFlowService {
     });
     this.broadcast('state', this.getPublicState());
     return this.upstox.getStatus();
+  }
+
+  getZerodhaMcpStatus() {
+    return this.zerodhaMcp.getStatus();
+  }
+
+  setMarketProvider(provider = 'upstox') {
+    const norm =
+      provider === 'zerodha_mcp' || provider === 'zerodha-mcp' || provider === 'zerodha'
+        ? 'zerodha_mcp'
+        : 'upstox';
+    if (this.marketProvider !== norm) {
+      this.upstox.stopWebSocket();
+      this.zerodhaMcp.stopWebSocket();
+      this.marketProvider = norm;
+      this._saveEnv({ MARKET_DATA_PROVIDER: norm });
+      this.updateConfig({ marketProvider: norm });
+      const broker = this.getBrokerClient();
+      if (broker.isConnected() && !this.dryRun) {
+        this.ensureUpstoxWebSocket().catch(() => {});
+        this.runPollCycle({ manual: true }).catch(() => {});
+      }
+      this.broadcast('state', this.getPublicState());
+    }
+    return {
+      ok: true,
+      marketProvider: this.marketProvider,
+      status: this.getBrokerClient().getStatus(),
+    };
+  }
+
+  updateZerodhaMcpConfig({
+    mcpUrl,
+    mcpTransport,
+    mcpCommand,
+    mcpArgs,
+    apiKey,
+    apiSecret,
+    accessToken,
+    pollIntervalMs,
+    activate,
+  } = {}) {
+    const envUpdates = {};
+    if (mcpUrl !== undefined && String(mcpUrl).trim()) envUpdates.ZERODHA_MCP_URL = String(mcpUrl).trim();
+    if (mcpTransport !== undefined && String(mcpTransport).trim()) {
+      envUpdates.ZERODHA_MCP_TRANSPORT = String(mcpTransport).trim().toLowerCase();
+    }
+    if (mcpCommand !== undefined) envUpdates.ZERODHA_MCP_COMMAND = String(mcpCommand).trim();
+    if (mcpArgs !== undefined) {
+      envUpdates.ZERODHA_MCP_ARGS = Array.isArray(mcpArgs) ? JSON.stringify(mcpArgs) : String(mcpArgs).trim();
+    }
+    if (apiKey !== undefined) envUpdates.ZERODHA_API_KEY = String(apiKey).trim();
+    if (apiSecret !== undefined && apiSecret !== '') envUpdates.ZERODHA_API_SECRET = String(apiSecret).trim();
+    const cleanToken = accessToken !== undefined ? normalizeBearerToken(accessToken) : '';
+    if (cleanToken) envUpdates.ZERODHA_ACCESS_TOKEN = cleanToken;
+    if (pollIntervalMs !== undefined && Number(pollIntervalMs) >= 1000) {
+      envUpdates.ZERODHA_MCP_POLL_MS = String(Number(pollIntervalMs));
+    }
+
+    this._saveEnv(envUpdates);
+    this.zerodhaMcp.updateConfig({
+      mcpUrl,
+      mcpTransport,
+      mcpCommand,
+      mcpArgs,
+      apiKey,
+      apiSecret,
+      accessToken: cleanToken || undefined,
+      pollIntervalMs,
+    });
+
+    if (activate) {
+      this.setMarketProvider('zerodha_mcp');
+    } else if (this.marketProvider === 'zerodha_mcp' && this.zerodhaMcp.isConnected() && !this.dryRun) {
+      this.ensureUpstoxWebSocket().catch(() => {});
+      this.runPollCycle({ manual: true }).catch(() => {});
+    }
+
+    this.broadcast('state', this.getPublicState());
+    return { ok: true, status: this.zerodhaMcp.getStatus(), marketProvider: this.marketProvider };
+  }
+
+  async initiateZerodhaMcpLogin() {
+    const loginUrl = await this.zerodhaMcp.initiateLogin();
+    this.broadcast('state', this.getPublicState());
+    return {
+      ok: true,
+      loginUrl,
+      connected: this.zerodhaMcp.isConnected(),
+      status: this.zerodhaMcp.getStatus(),
+    };
+  }
+
+  async verifyAndSaveZerodhaMcpSession(rawToken = '', { activate = true } = {}) {
+    const verified = await this.zerodhaMcp.verifyAccessToken(rawToken);
+    const envUpdates = {};
+    if (verified.token) envUpdates.ZERODHA_ACCESS_TOKEN = verified.token;
+    if (this.zerodhaMcp.sessionId) envUpdates.ZERODHA_MCP_SESSION_ID = this.zerodhaMcp.sessionId;
+    if (Object.keys(envUpdates).length) this._saveEnv(envUpdates);
+
+    if (activate && this.marketProvider !== 'zerodha_mcp') {
+      this.setMarketProvider('zerodha_mcp');
+    } else if (this.marketProvider === 'zerodha_mcp' && this.zerodhaMcp.isConnected() && !this.dryRun) {
+      this.ensureUpstoxWebSocket().catch(() => {});
+      this.runPollCycle({ manual: true }).catch(() => {});
+    }
+
+    this.broadcast('state', this.getPublicState());
+    return { ok: true, status: this.zerodhaMcp.getStatus(), marketProvider: this.marketProvider };
+  }
+
+  disconnectZerodhaMcp() {
+    this.zerodhaMcp.clearToken();
+    this._saveEnv({
+      ZERODHA_ACCESS_TOKEN: '',
+      ZERODHA_MCP_SESSION_ID: '',
+    });
+    this.broadcast('state', this.getPublicState());
+    return this.zerodhaMcp.getStatus();
   }
 
   async start() {

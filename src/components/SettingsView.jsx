@@ -193,6 +193,92 @@ export default function SettingsView() {
           </details>
         </section>
 
+        <section class="card-section" id="zerodhaMcpSection" aria-labelledby="zerodhaMcpHeading">
+          <div class="card-head">
+            <h2 id="zerodhaMcpHeading">Zerodha Kite MCP</h2>
+            <span id="zerodhaStatusBadge" class="status-pill">Not connected</span>
+          </div>
+
+          <p id="zerodhaMeta" class="help-text">
+            Connect via Zerodha's Kite Model Context Protocol (MCP) server (<code>https://mcp.kite.trade/mcp</code> or local <code>stdio</code>/<code>sse</code>) for quotes, market depth, historical candles &amp; futures OI.
+          </p>
+
+          <div className="field-row" style={{ marginBottom: '12px' }}>
+            <div className="field">
+              <label htmlFor="marketProviderSelect">Active Market Data Provider</label>
+              <select id="marketProviderSelect" className="control" defaultValue="upstox">
+                <option value="upstox">Upstox API</option>
+                <option value="zerodha_mcp">Zerodha Kite MCP</option>
+              </select>
+            </div>
+            <div className="field" style={{ display: 'flex', alignItems: 'flex-end' }}>
+              <button type="button" id="switchProviderBtn" className="btn-ui">Apply Provider</button>
+            </div>
+          </div>
+
+          <form id="zerodhaMcpForm" aria-label="Zerodha Kite MCP Configuration" method="POST" action="/api/zerodha/config" noValidate>
+            <fieldset className="rule-group">
+              <legend className="visually-hidden">Zerodha MCP Server Settings</legend>
+
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="zerodhaMcpUrl">MCP Server URL</label>
+                  <input
+                    type="url"
+                    id="zerodhaMcpUrl"
+                    name="mcpUrl"
+                    className="control"
+                    defaultValue="https://mcp.kite.trade/mcp"
+                    placeholder="https://mcp.kite.trade/mcp"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="zerodhaMcpTransport">Transport</label>
+                  <select id="zerodhaMcpTransport" name="mcpTransport" className="control" defaultValue="auto">
+                    <option value="auto">Auto</option>
+                    <option value="http">Streamable HTTP</option>
+                    <option value="sse">HTTP + SSE</option>
+                    <option value="stdio">Local stdio command</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="field full">
+                <label htmlFor="zerodhaMcpToken">Bearer / Session Token (optional for hosted OAuth)</label>
+                <div className="input-wrap">
+                  <input
+                    type="password"
+                    id="zerodhaMcpToken"
+                    name="token"
+                    className="control"
+                    placeholder="Paste MCP Bearer Token (or leave blank and click Login via Kite MCP)"
+                    autoComplete="new-password"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    id="toggleZerodhaTokenBtn"
+                    className="btn-ui"
+                    aria-pressed="false"
+                    aria-label="Show Zerodha MCP Token"
+                  >Show</button>
+                </div>
+              </div>
+            </fieldset>
+
+            <div className="btn-row">
+              <button type="button" id="zerodhaLoginBtn" className="btn-ui">Login via Kite MCP</button>
+              <button type="submit" id="zerodhaVerifyBtn" className="btn-ui">Verify &amp; Activate MCP</button>
+              <button type="button" id="zerodhaDisconnectBtn" className="btn-ui" hidden>Disconnect</button>
+            </div>
+            <div id="zerodhaStatusMsg" className="form-status" role="status" aria-live="polite" />
+          </form>
+        </section>
+
         <section className="card-section" id="fxSection" aria-labelledby="fxHeading">
           <div className="card-head">
             <h2 id="fxHeading">Display &amp; Ambient FX</h2>

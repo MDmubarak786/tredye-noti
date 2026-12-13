@@ -193,6 +193,68 @@ function createDashboardServer(appController) {
     res.json({ ok: true, status });
   });
 
+  // Market Data Provider Switch & Zerodha Kite MCP Endpoints
+  app.post('/api/provider', (req, res) => {
+    const provider = req.body?.provider ?? req.body?.marketProvider ?? 'upstox';
+    const out = appController.setMarketProvider(provider);
+    res.json(out);
+  });
+
+  app.get('/api/zerodha/status', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      marketProvider: appController.marketProvider,
+      status: appController.getZerodhaMcpStatus(),
+    });
+  });
+
+  app.post('/api/zerodha/config', (req, res) => {
+    const out = appController.updateZerodhaMcpConfig(req.body || {});
+    res.json(out);
+  });
+
+  app.post(
+    '/api/zerodha/login',
+    asyncHandler(async (_req, res) => {
+      try {
+        const out = await appController.initiateZerodhaMcpLogin();
+        res.json(out);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+        res.status(status).json({
+          ok: false,
+          error: err?.message || 'Failed to initiate Zerodha MCP login',
+          loginUrl: err?.loginUrl || undefined,
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/zerodha/token',
+    asyncHandler(async (req, res) => {
+      try {
+        const token = req.body?.token ?? req.body?.accessToken ?? '';
+        const activate = req.body?.activate !== undefined ? Boolean(req.body.activate) : true;
+        const out = await appController.verifyAndSaveZerodhaMcpSession(token, { activate });
+        res.json(out);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+        res.status(status).json({
+          ok: false,
+          error: err?.message || 'Failed to verify Zerodha MCP session',
+          loginUrl: err?.loginUrl || undefined,
+        });
+      }
+    })
+  );
+
+  app.post('/api/zerodha/disconnect', (_req, res) => {
+    const status = appController.disconnectZerodhaMcp();
+    res.json({ ok: true, status });
+  });
+
   // Local npm-installed vendor assets (immutable aggressive caching)
   const vendorCacheOpts = { maxAge: '365d', immutable: true };
   app.get('/vendor/fonts.css', (_req, res) => {

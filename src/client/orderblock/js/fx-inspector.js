@@ -643,7 +643,7 @@ function inspectorHTML(s) {
   // are shown greyed with its date, never as if live. A modelled value is never a number.
   const stale = obFlowStaleDay();
   // when the server rebuilt POC / CVD / buy % from today's tape, the flow and the signals are live
-  const flowLive = obMeta().flowSource === 'UPSTOX_TAPE';
+  const flowLive = obMeta().flowSource === 'UPSTOX_TAPE' || obMeta().flowSource === 'ZERODHA_MCP_TAPE';
   // OI change and build-up from the stock's own futures (near + next month), live from Upstox
   const oiLive = !!(s.f && typeof s.f.oiN === 'number');
   const st = v => (stale && !oiLive ? `<span class="stale">${v}</span>` : v);
