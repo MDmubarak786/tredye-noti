@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { AggressorTracker } = require('../engine/aggressor');
+const { getMarketStatus } = require('../market/hours');
 const { decodeJwtClaims, isJwtExpired, normalizeBearerToken } = require('../upstox/jwt');
 const { IST_OFFSET_MS, istDateStr, computeOrderBookStats } = require('../market/quote-utils');
 const { McpTransportClient, extractFirstUrl, isAuthErrorText } = require('./mcp-transport');
@@ -151,7 +152,7 @@ class ZerodhaMcpClient {
     this.loginUrl = '';
     this.issuedAt = 0;
 
-    this.pollIntervalMs = Math.max(1000, Number(options.pollIntervalMs || process.env.ZERODHA_MCP_POLL_MS || 3000));
+    this.pollIntervalMs = Math.max(1000, Number(options.pollIntervalMs || process.env.ZERODHA_MCP_POLL_MS || 5000));
     this.useMcpInstrumentsOnly = Boolean(
       options.useMcpInstrumentsOnly !== undefined
         ? options.useMcpInstrumentsOnly
@@ -627,17 +628,30 @@ class ZerodhaMcpClient {
       throw err;
     }
     const tools = this.transport.getToolNames();
-    if (tools.includes('get_profile')) {
-      try {
-        const prof = await this._callTool(['get_profile'], {});
-        if (prof && typeof prof === 'object') this.userProfile = prof.data || prof;
-      } catch {
-        // profile fetch is optional
-      }
-    }
+    await this.refreshProfile();
     this.sessionId = this.transport.sessionId || this.sessionId;
     this.saveToken();
-    return this.userProfile || { authenticated: true };
+    return this.userProfile || { authenticated: true, tools };
+  }
+
+  async refreshProfile() {
+    await this.transport.ensureInitialized();
+    const tools = this.transport.getToolNames();
+    try {
+      let prof = null;
+      if (tools.includes('portfolio')) {
+        prof = await this._callTool(['portfolio'], { mode: 'profile' });
+      } else if (tools.includes('get_profile')) {
+        prof = await this._callTool(['get_profile'], {});
+      }
+      if (prof && typeof prof === 'object') {
+        this.userProfile = prof.data && !prof.user_id ? prof.data : prof;
+        this.saveToken();
+      }
+    } catch {
+      // profile fetch is optional
+    }
+    return this.userProfile;
   }
 
   async initiateLogin(redirectUri = this.redirectUri) {
@@ -754,11 +768,16 @@ class ZerodhaMcpClient {
     const tools = this.transport.getToolNames();
     let user = null;
 
-    if (tools.includes('get_profile')) {
+    if (tools.includes('portfolio')) {
+      const prof = await this._callTool(['portfolio'], { mode: 'profile' });
+      if (prof && typeof prof === 'object') user = prof.data && !prof.user_id ? prof.data : prof;
+    } else if (tools.includes('get_profile')) {
       const prof = await this._callTool(['get_profile'], {});
       if (prof && typeof prof === 'object') {
         user = prof.data || prof;
       }
+    } else if (tools.includes('market')) {
+      await this._callTool(['market'], { mode: 'quote', instruments: ['NSE:RELIANCE'] });
     } else if (tools.includes('get_quotes') || tools.includes('get_quote')) {
       await this._callTool(['get_quotes', 'get_quote'], def =>
         this._buildQuotesArgs(def, ['NSE:RELIANCE'])
@@ -944,17 +963,39 @@ class ZerodhaMcpClient {
     this._mcpSearchAttempted.add(sym);
 
     try {
-      const nseRes = await this._callTool(['search_instruments', 'get_instruments'], def =>
-        this._buildSearchArgs(def, sym, 'NSE')
-      );
-      const list = Array.isArray(nseRes) ? nseRes : nseRes?.data || nseRes?.instruments || [];
-      if (Array.isArray(list)) this._ingestInstrumentRecords(list);
+      await this.transport.ensureInitialized();
+      const useGrouped = this.transport.getToolNames().includes('market');
+      if (useGrouped) {
+        const nseRes = await this._callTool(['market'], {
+          mode: 'search',
+          query: sym,
+          filter_on: 'tradingsymbol',
+          limit: 50,
+        });
+        const list = Array.isArray(nseRes) ? nseRes : nseRes?.data || [];
+        if (Array.isArray(list)) this._ingestInstrumentRecords(list);
 
-      const nfoRes = await this._callTool(['search_instruments', 'get_instruments'], def =>
-        this._buildSearchArgs(def, sym, 'NFO')
-      );
-      const futList = Array.isArray(nfoRes) ? nfoRes : nfoRes?.data || nfoRes?.instruments || [];
-      if (Array.isArray(futList)) this._ingestInstrumentRecords(futList);
+        const nfoRes = await this._callTool(['market'], {
+          mode: 'search',
+          query: `NFO:${sym}`,
+          filter_on: 'underlying',
+          limit: 50,
+        });
+        const futList = Array.isArray(nfoRes) ? nfoRes : nfoRes?.data || [];
+        if (Array.isArray(futList)) this._ingestInstrumentRecords(futList);
+      } else {
+        const nseRes = await this._callTool(['search_instruments', 'get_instruments'], def =>
+          this._buildSearchArgs(def, sym, 'NSE')
+        );
+        const list = Array.isArray(nseRes) ? nseRes : nseRes?.data || nseRes?.instruments || [];
+        if (Array.isArray(list)) this._ingestInstrumentRecords(list);
+
+        const nfoRes = await this._callTool(['search_instruments', 'get_instruments'], def =>
+          this._buildSearchArgs(def, sym, 'NFO')
+        );
+        const futList = Array.isArray(nfoRes) ? nfoRes : nfoRes?.data || nfoRes?.instruments || [];
+        if (Array.isArray(futList)) this._ingestInstrumentRecords(futList);
+      }
 
       this.instrumentsLoadedAt = Date.now();
       this._saveInstrumentsCache();
@@ -1068,16 +1109,29 @@ class ZerodhaMcpClient {
   }
 
   async _fetchCandlesByTokenOrKey(key, token, interval, fromStr, toStr) {
-    const res = await this._callTool(['get_historical_data', 'historical_data'], def =>
-      this._buildHistoricalArgs(def, {
-        token: token || key,
-        key,
-        from: fromStr,
-        to: toStr,
-        interval,
-        oi: true,
-      })
-    );
+    await this.transport.ensureInitialized();
+    const useGrouped = this.transport.getToolNames().includes('market');
+    const numericToken = Number(token);
+    const res = useGrouped
+      ? await this._callTool(['market'], {
+          mode: 'historical',
+          instrument_token: Number.isFinite(numericToken) && numericToken > 0 ? numericToken : token,
+          interval,
+          from_date: fromStr,
+          to_date: toStr,
+          oi: true,
+          continuous: false,
+        })
+      : await this._callTool(['get_historical_data', 'historical_data'], def =>
+          this._buildHistoricalArgs(def, {
+            token: token || key,
+            key,
+            from: fromStr,
+            to: toStr,
+            interval,
+            oi: true,
+          })
+        );
     const raw = Array.isArray(res) ? res : res?.candles || res?.data?.candles || res?.data || [];
     return this.normalizeRawCandles(raw);
   }
@@ -1097,13 +1151,17 @@ class ZerodhaMcpClient {
 
   async _fetchQuotesMap(keys = []) {
     if (!keys.length) return {};
+    await this.transport.ensureInitialized();
+    const useGrouped = this.transport.getToolNames().includes('market');
     const merged = {};
     const chunkSize = 400;
     for (let i = 0; i < keys.length; i += chunkSize) {
       const batch = keys.slice(i, i + chunkSize);
-      const res = await this._callTool(['get_quotes', 'get_quote'], def =>
-        this._buildQuotesArgs(def, batch)
-      );
+      const res = useGrouped
+        ? await this._callTool(['market'], { mode: 'quote', instruments: batch })
+        : await this._callTool(['get_quotes', 'get_quote'], def =>
+            this._buildQuotesArgs(def, batch)
+          );
       const data = res && typeof res === 'object' ? res.data || res : {};
       Object.assign(merged, data);
     }
@@ -1393,9 +1451,16 @@ class ZerodhaMcpClient {
     } finally {
       this._streamInFlight = false;
       if (this._streamActive && this.isConnected()) {
+        const marketOpen = Boolean(getMarketStatus().open);
+        const baseDelay = marketOpen ? this.pollIntervalMs : Math.max(this.pollIntervalMs, 60000);
+        const backoffDelay =
+          this.rateLimitedUntil && this.rateLimitedUntil > Date.now()
+            ? this.rateLimitedUntil - Date.now() + 1000
+            : 0;
+        const delayMs = Math.max(baseDelay, backoffDelay);
         this._streamTimer = setTimeout(() => {
           this._pollStreamOnce().catch(() => {});
-        }, this.pollIntervalMs);
+        }, delayMs);
       }
     }
   }

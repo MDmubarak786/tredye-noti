@@ -31,12 +31,17 @@ const { printDryRunSummary } = require('./dry-run-printer');
 
 class TredyeFlowService {
   constructor(options = {}) {
-    this.envFile = options.envPath || path.join(process.cwd(), '.env');
-    this.persistProcessEnv = !options.envPath;
-    loadDotEnv(this.envFile);
+    const dataBaseDir = options.dbPath ? path.dirname(options.dbPath) : path.join(process.cwd(), 'data');
+    this.envFile =
+      options.envPath ||
+      (options.dbPath ? path.join(dataBaseDir, '.env') : path.join(process.cwd(), '.env'));
+    this.persistProcessEnv = !options.envPath && !options.dbPath;
+    this.demoMode = Boolean(options.demo);
+    if (!this.demoMode || options.envPath) {
+      loadDotEnv(this.envFile);
+    }
     this.port = Number(options.port || process.env.PORT || 4600);
     this.dashboardUrl = `http://localhost:${this.port}`;
-    this.demoMode = Boolean(options.demo);
     this.dryRun = Boolean(options.dryRun);
     // clock for market-hours decisions (injectable for tests)
     this.now = typeof options.now === 'function' ? options.now : () => Date.now();
@@ -48,16 +53,28 @@ class TredyeFlowService {
 
     this.client = new TredyeClient();
     this.upstox = new UpstoxClient(options.upstox);
-    this.zerodhaMcp = new ZerodhaMcpClient(options.zerodhaMcp);
+    this.zerodhaMcp = new ZerodhaMcpClient(
+      options.zerodhaMcp ||
+        (options.dbPath
+          ? {
+              accessToken: '',
+              tokenFile: path.join(dataBaseDir, 'zerodha-mcp-token.json'),
+              instrumentsFile: path.join(dataBaseDir, 'zerodha-instruments-map.json'),
+            }
+          : undefined)
+    );
     const envProvider = String(process.env.MARKET_DATA_PROVIDER || '').trim().toLowerCase();
     const requestedProvider = String(
       options.marketProvider || envProvider || savedCfg?.marketProvider || ''
     )
       .trim()
       .toLowerCase();
-    if (
-      (requestedProvider === 'zerodha_mcp' || requestedProvider === 'zerodha-mcp' || requestedProvider === 'zerodha') &&
-      (!this.demoMode || options.marketProvider || this.zerodhaMcp.isConnected())
+    if (this.demoMode && !options.marketProvider) {
+      this.marketProvider = 'upstox';
+    } else if (
+      requestedProvider === 'zerodha_mcp' ||
+      requestedProvider === 'zerodha-mcp' ||
+      requestedProvider === 'zerodha'
     ) {
       this.marketProvider = 'zerodha_mcp';
     } else if (requestedProvider === 'upstox') {
@@ -205,7 +222,7 @@ class TredyeFlowService {
             break;
           }
         }
-        await new Promise(r => setTimeout(r, 250));
+        await new Promise(r => setTimeout(r, broker.provider === 'zerodha_mcp' ? 350 : 250));
       }
     } finally {
       this.seedingFutOi = false;
@@ -309,7 +326,7 @@ class TredyeFlowService {
           }
           // anything else: leave this stock unseeded; a later run retries it
         }
-        await new Promise(r => setTimeout(r, 250));
+        await new Promise(r => setTimeout(r, broker.provider === 'zerodha_mcp' ? 350 : 250));
       }
     } finally {
       this.seedingLivePaths = false;
@@ -734,6 +751,9 @@ class TredyeFlowService {
       const broker = this.getBrokerClient();
       const tags = this._brokerSourceTags();
       if (broker.isConnected() && stocks.length > 0) {
+        if (broker === this.zerodhaMcp && !broker.userProfile && typeof broker.refreshProfile === 'function') {
+          broker.refreshProfile().catch(() => {});
+        }
         try {
           const quotes = await broker.fetchQuotes(stocks.map(s => s.symbol));
           this.mergeUpstoxTicks(quotes);
@@ -744,9 +764,7 @@ class TredyeFlowService {
             this.ensureUpstoxWebSocket(stocks.map(s => s.symbol)).catch(() => {});
           }
         } catch (err) {
-          if (err.status === 401) {
-            broker.lastError = err.message;
-          }
+          broker.lastError = err.message;
         }
       }
 

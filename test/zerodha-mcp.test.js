@@ -714,3 +714,139 @@ test('Zerodha MCP OAuth 2.1 flow handles HTTP 401 WWW-Authenticate, DCR, PKCE S2
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ZerodhaMcpClient supports grouped mcp.kite.trade tools (market, portfolio) and persisted Mcp-Session-Id', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodha-mcp-grouped-'));
+  let initCount = 0;
+
+  const groupedServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+    if (rpc.method === 'initialize') {
+      if (req.headers['mcp-session-id']) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: 0, message: 'duplicate "initialize" received' } }));
+        return;
+      }
+      initCount++;
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'grouped-sess-1' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }));
+      return;
+    }
+
+    if (rpc.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
+    if (rpc.method === 'tools/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            tools: [
+              { name: 'portfolio', inputSchema: { type: 'object', properties: { mode: { type: 'string' } } } },
+              { name: 'market', inputSchema: { type: 'object', properties: { mode: { type: 'string' } } } },
+              { name: 'session', inputSchema: { type: 'object', properties: { mode: { type: 'string' } } } },
+            ],
+          },
+        })
+      );
+      return;
+    }
+
+    if (rpc.method === 'tools/call') {
+      const { name, arguments: args } = rpc.params;
+      let payload = {};
+      if (name === 'portfolio' && args.mode === 'profile') {
+        payload = { user_id: 'GRP1', user_name: 'Grouped Profile User', email: 'g@example.com' };
+      } else if (name === 'market' && args.mode === 'search') {
+        payload = {
+          data: [
+            {
+              instrument_token: 738561,
+              exchange_token: '2885',
+              tradingsymbol: 'RELIANCE',
+              name: 'RELIANCE INDUSTRIES',
+              lot_size: 1,
+              instrument_type: 'EQ',
+              segment: 'NSE',
+              exchange: 'NSE',
+            },
+          ],
+        };
+      } else if (name === 'market' && args.mode === 'quote') {
+        payload = {
+          data: {
+            'NSE:RELIANCE': {
+              instrument_token: 738561,
+              last_price: 1284.7,
+              ohlc: { open: 1274, high: 1291, low: 1269, close: 1278.8 },
+              volume: 5000000,
+              average_price: 1281.2,
+              buy_quantity: 20000,
+              sell_quantity: 10000,
+              last_trade_time: '2026-12-11T15:59:43+05:30',
+            },
+          },
+        };
+      } else if (name === 'market' && args.mode === 'historical') {
+        assert.equal(typeof args.instrument_token, 'number');
+        payload = {
+          data: [
+            { date: '2026-12-11T09:15:00+05:30', open: 1274, high: 1284, low: 1269, close: 1280, volume: 950000, oi: 0 },
+            { date: '2026-12-11T09:20:00+05:30', open: 1280, high: 1285, low: 1277, close: 1284.7, volume: 250000, oi: 0 },
+          ],
+        };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(resolve => groupedServer.listen(0, '127.0.0.1', resolve));
+  const mcpUrl = `http://127.0.0.1:${groupedServer.address().port}/mcp`;
+
+  try {
+    // Pass an already-persisted sessionId — ensureInitialized should reuse tools/list without duplicate initialize
+    const client = new ZerodhaMcpClient({
+      mcpUrl,
+      accessToken: 'tok-123',
+      sessionId: 'grouped-sess-1',
+      useMcpInstrumentsOnly: true,
+      tokenFile: path.join(tmpDir, 'token.json'),
+      instrumentsFile: path.join(tmpDir, 'instruments.json'),
+    });
+
+    await client.refreshProfile();
+    assert.equal(initCount, 0);
+    assert.equal(client.getStatus().user.userName, 'Grouped Profile User');
+
+    await client._resolveSymbolViaMcp('RELIANCE');
+    const quotes = await client.fetchQuotes(['RELIANCE']);
+    assert.equal(quotes.RELIANCE.ltp, 1284.7);
+    assert.equal(quotes.RELIANCE.prev, 1278.8);
+
+    const bars = await client.fetchOneDayCandles('RELIANCE', 5);
+    assert.equal(bars.length, 2);
+    assert.equal(bars[1].c, 1284.7);
+  } finally {
+    await new Promise(resolve => groupedServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

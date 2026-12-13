@@ -531,7 +531,24 @@ class McpTransportClient extends EventEmitter {
       if (force) {
         this._initialized = false;
         this._tools.clear();
+        this.sessionId = '';
       }
+
+      // If we already hold a persisted MCP session ID, try tools/list directly first
+      if (this.sessionId && !force) {
+        try {
+          const listRes = await this.request('tools/list', {});
+          this._tools.clear();
+          for (const t of listRes?.tools || []) {
+            if (t?.name) this._tools.set(t.name, t);
+          }
+          this._initialized = true;
+          return;
+        } catch {
+          this.sessionId = '';
+        }
+      }
+
       await this.request('initialize', {
         protocolVersion: DEFAULT_PROTOCOL_VERSION,
         capabilities: {},
