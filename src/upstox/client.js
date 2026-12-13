@@ -69,6 +69,11 @@ class UpstoxClient {
     this.instrumentBySymbol = new Map(); // RELIANCE -> { sym, key, exchangeToken, name, isin, lotSize }
     this.symbolByInstrumentKey = new Map(); // NSE_EQ|INE002A01018 -> RELIANCE
     this.instrumentsLoadedAt = 0;
+    // stock futures by underlying: RELIANCE -> [{ key: 'NSE_FO|59097', expiry (ms), lot }], nearest first
+    this.futuresBySymbol = new Map();
+    // live futures feed: instrument key -> { sym, oi, ltp, cp, ts } (subscribed contracts only)
+    this.futureSymByKey = new Map();
+    this.futureTicks = new Map();
 
     this.ws = null;
     this.wsConnected = false;
@@ -270,6 +275,8 @@ class UpstoxClient {
       wsConnected: this.wsConnected,
       lastTickAt: this.lastTickAt || null,
       instrumentsMapped: this.instrumentBySymbol.size,
+      futuresMapped: this.futuresBySymbol.size,
+      futuresLive: this.futureTicks.size,
       marketStatus: this.marketStatus,
       lastError: this.lastError,
     };
@@ -498,8 +505,10 @@ class UpstoxClient {
         this.instrumentBySymbol.set(item.sym, item);
         this.symbolByInstrumentKey.set(item.key, item.sym);
       }
+      this.futuresBySymbol = new Map(Object.entries(raw.futures || {}));
       const firstEntryHasToken = !raw.entries.length || Boolean(raw.entries[0].exchangeToken);
-      this.instrumentsLoadedAt = Number(raw.version || 1) >= 2 && firstEntryHasToken ? Number(raw.loadedAt || 0) : 0;
+      // a cache from before futures were kept (version < 3) is refetched on first use
+      this.instrumentsLoadedAt = Number(raw.version || 1) >= 3 && firstEntryHasToken ? Number(raw.loadedAt || 0) : 0;
       return this.instrumentBySymbol.size > 0;
     } catch {
       return false;
@@ -525,11 +534,17 @@ class UpstoxClient {
     const records = JSON.parse(text);
 
     const entries = [];
+    const futures = {};
     this.instrumentBySymbol.clear();
     this.symbolByInstrumentKey.clear();
 
     for (const r of records) {
       if (!r || !r.instrument_key) continue;
+      if (r.segment === 'NSE_FO' && r.instrument_type === 'FUT' && r.underlying_type === 'EQUITY' && r.underlying_symbol) {
+        const u = String(r.underlying_symbol).toUpperCase().trim();
+        (futures[u] = futures[u] || []).push({ key: r.instrument_key, expiry: Number(r.expiry) || 0, lot: Number(r.lot_size || 1) });
+        continue;
+      }
       if (r.segment === 'NSE_EQ' && r.instrument_type === 'EQ' && r.trading_symbol) {
         const sym = String(r.trading_symbol).toUpperCase().trim();
         if (!this.instrumentBySymbol.has(sym)) {
@@ -548,12 +563,14 @@ class UpstoxClient {
       }
     }
 
+    for (const list of Object.values(futures)) list.sort((a, b) => a.expiry - b.expiry);
+    this.futuresBySymbol = new Map(Object.entries(futures));
     this.instrumentsLoadedAt = Date.now();
     try {
       fs.mkdirSync(path.dirname(this.instrumentsFile), { recursive: true });
       fs.writeFileSync(
         this.instrumentsFile,
-        JSON.stringify({ version: 2, loadedAt: this.instrumentsLoadedAt, entries })
+        JSON.stringify({ version: 3, loadedAt: this.instrumentsLoadedAt, entries, futures })
       );
     } catch {
       // ignore disk cache failures
@@ -563,6 +580,42 @@ class UpstoxClient {
   getInstrumentKey(symbol) {
     const sym = String(symbol || '').toUpperCase().trim();
     return this.instrumentBySymbol.get(sym)?.key || null;
+  }
+
+  /**
+   * The stock's futures contracts that count toward its open interest at `nowMs`: the nearest two
+   * unexpired ones (near + next month). Summing both keeps OI change honest through the rollover week,
+   * when positions move from the near contract to the next.
+   */
+  activeFutures(symbol, nowMs = Date.now()) {
+    const list = this.futuresBySymbol.get(String(symbol || '').toUpperCase().trim()) || [];
+    return list.filter(f => f.expiry > nowMs).slice(0, 2);
+  }
+
+  /** Latest open interest from the live feed, summed over the stock's subscribed contracts. */
+  liveFuturesOi(symbol, nowMs = Date.now()) {
+    const contracts = this.activeFutures(symbol, nowMs);
+    if (!contracts.length) return null;
+    let oi = 0;
+    let seen = 0;
+    let ts = 0;
+    for (const f of contracts) {
+      const t = this.futureTicks.get(f.key);
+      if (!t || !(t.oi >= 0)) continue;
+      oi += t.oi;
+      seen++;
+      ts = Math.max(ts, t.ts || 0);
+    }
+    if (seen !== contracts.length) return null; // a partial sum would read as an OI drop
+    const near = this.futureTicks.get(contracts[0].key);
+    return { oi, ts, contracts, nearLtp: near?.ltp || null, nearPrev: near?.cp || null };
+  }
+
+  /** Daily candles (with OI) for one instrument key, oldest first; `from`/`to` are IST yyyy-mm-dd. */
+  async fetchDailyCandlesByKey(key, from, to) {
+    if (!this.isConnected()) return null;
+    const json = await this.apiRequest(`/v3/historical-candle/${encodeURIComponent(key)}/days/1/${to}/${from}`);
+    return this.normalizeRawCandles(json?.data?.candles);
   }
 
   async fetchQuotes(symbols = []) {
@@ -809,7 +862,16 @@ class UpstoxClient {
       const k = this.getInstrumentKey(sym);
       if (k) keys.push(k);
     }
-    this.wsWantedKeys = keys.slice(0, 500);
+    // each stock's near + next-month future, for live open interest (equity keys first)
+    this.futureSymByKey.clear();
+    const futKeys = [];
+    for (const sym of symbols) {
+      for (const f of this.activeFutures(sym)) {
+        this.futureSymByKey.set(f.key, String(sym).toUpperCase());
+        futKeys.push(f.key);
+      }
+    }
+    this.wsWantedKeys = [...keys.slice(0, 500), ...futKeys].slice(0, 1500);
     if (this.wsWantedKeys.length === 0) return false;
 
     this.stopWebSocket(false);
@@ -863,7 +925,25 @@ class UpstoxClient {
           const ticks = {};
           let count = 0;
 
+          let futCount = 0;
           for (const [key, feed] of Object.entries(feeds)) {
+            const futSym = this.futureSymByKey.get(key);
+            if (futSym && feed) {
+              const fm = feed.fullFeed?.marketFF;
+              const fl = fm?.ltpc || feed.ltpc;
+              const oi = Number(fm?.oi);
+              if (Number.isFinite(oi) && oi > 0) {
+                this.futureTicks.set(key, {
+                  sym: futSym,
+                  oi,
+                  ltp: Number(fl?.ltp) || null,
+                  cp: Number(fl?.cp) || null,
+                  ts: Number(fl?.ltt) || Date.now(),
+                });
+                futCount++;
+              }
+              continue;
+            }
             const sym = this.symbolByInstrumentKey.get(key);
             if (!sym || !feed) continue;
 
@@ -920,10 +1000,10 @@ class UpstoxClient {
             count++;
           }
 
-          if (count > 0) {
-            this.lastTickAt = Date.now();
+          if (count > 0 || futCount > 0) {
+            if (count > 0) this.lastTickAt = Date.now();
             if (typeof this.onTickCallback === 'function') {
-              this.onTickCallback(ticks, this.marketStatus);
+              this.onTickCallback(ticks, this.marketStatus, { futures: futCount });
             }
           }
         } catch {

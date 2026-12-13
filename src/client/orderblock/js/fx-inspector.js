@@ -637,18 +637,21 @@ function inspectorHTML(s) {
   else if (s.event) rows += `<div class="row"><span class="k">move</span><span style="color:var(--amber)">⊘ −10% EVENT</span></div>`;
   rows += `<div class="g2"><div class="row"><span class="k">rank</span><span>p${(s.p * 100).toFixed(1)} · ${rank}</span></div>`;
   if (L) rows += `<div class="row"><span class="k">conv</span><span>${s.conv} <span class="pp">${s.pips.map(x => x ? '●' : '○').join('')}</span></span></div>`;
-  // OI change, rupee flow and the flow signals come from the Tredye feed: when that feed is not from
-  // today they are shown greyed with its date, never as if live. A modelled value is never a number.
+  // rupee flow and the flow signals come from the Tredye feed: when that feed is not from today they
+  // are shown greyed with its date, never as if live. A modelled value is never a number.
   const stale = obFlowStaleDay();
-  // when the server rebuilt POC / CVD / buy % from today's tape, the flow and the signals are live;
-  // only OI change still comes from the stale feed
+  // when the server rebuilt POC / CVD / buy % from today's tape, the flow and the signals are live
   const flowLive = obMeta().flowSource === 'UPSTOX_TAPE';
-  const st = v => (stale ? `<span class="stale">${v}</span>` : v);
+  // OI change and build-up from the stock's own futures (near + next month), live from Upstox
+  const oiLive = !!(s.f && typeof s.f.oiN === 'number');
+  const st = v => (stale && !oiLive ? `<span class="stale">${v}</span>` : v);
   const stF = v => (stale && !flowLive ? `<span class="stale">${v}</span>` : v);
-  rows += `<div class="row"><span class="k">OI</span><span>${s.oiReal ? st(`${sgnStr(s.oi)}${Math.abs(s.oi).toFixed(1)}%`) : '—'} · ${s.bu}</span></div>`;
+  const oiQty = n => (n >= 1e7 ? `${(n / 1e7).toFixed(2)} Cr` : `${(n / 1e5).toFixed(1)} L`);
+  rows += `<div class="row"><span class="k">OI</span><span>${s.oiReal ? st(`${sgnStr(s.oi)}${Math.abs(s.oi).toFixed(1)}%`) : '—'} · ${s.oiReal ? s.bu : `<span style="color:var(--ink-3)">${s.bu} (price + CVD)</span>`}</span></div>`;
+  if (oiLive) rows += `<div class="row src"><span>Futures OI ${oiQty(s.f.oiN)}${typeof s.f.oiP === 'number' ? ` · prev ${oiQty(s.f.oiP)}` : ''} · near + next month · ${s.f.oiK === 'CLOSE' ? 'NSE close' : 'live'}</span></div>`;
   rows += `<div class="row"><span class="k">flow</span><span>${s.deltaReal ? stF(`${sgnStr(s.delta)}₹${Math.abs(s.delta).toFixed(1)} Cr`) : '—'} · ${vwRel}</span></div>`;
   if (typeof s.flowAgree === 'number') rows += `<div class="row"><span class="k">signals</span><span>${stF(`${s.flowAgree}/${s.flowTotal || 5} ${s.flowSide || ''}${typeof s.strengthScore === 'number' ? ` · str ${Math.round(s.strengthScore)}` : ''}`)}</span></div>`;
-  if (stale) rows += `<div class="row src"><span>${flowLive ? `Flow from today's tape · OI from the feed of ${stale} (grey)` : `Order-flow feed last updated ${stale} · grey values are from then`}</span></div>`;
+  if (stale && !flowLive) rows += `<div class="row src"><span>Order-flow feed last updated ${stale} · grey values are from then</span></div>`;
   if (s.f && (typeof s.f.bp === 'number' || typeof s.f.imb === 'number')) rows += `<div class="row"><span class="k">buy</span><span>${typeof s.f.bp === 'number' ? s.f.bp.toFixed(0) + '%' : '—'}${typeof s.f.imb === 'number' ? ` · book ${sgnStr(s.f.imb)}${Math.abs(s.f.imb).toFixed(0)}` : ''}</span></div>`;
   if (two) rows += `<div class="row"><span class="k">VWAP</span><span>${inr(s.vwapEnd)}</span></div>`;
   // order-block levels are real only for stocks with real candles from the server (the top 20 a

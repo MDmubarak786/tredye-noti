@@ -310,7 +310,7 @@ test('computeSetupScore and SETUP_SCORE sort reward aligned OB proximity + stron
   assert.deepEqual(bySetup, ['ICICIBANK', 'ABCAPITAL']);
 });
 
-test('UpstoxClient.loadCachedInstruments invalidates v1 cache lacking exchangeToken and preserves v2', () => {
+test('UpstoxClient.loadCachedInstruments invalidates v1/v2 caches and preserves v3 with futures', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tredye-upstox-cache-'));
   try {
     const cacheFile = path.join(tmpDir, 'instruments.json');
@@ -329,19 +329,34 @@ test('UpstoxClient.loadCachedInstruments invalidates v1 cache lacking exchangeTo
     assert.equal(client.instrumentsLoadedAt, 0);
     assert.equal(client.instrumentBySymbol.get('RELIANCE')?.isin, 'INE002A01018');
 
-    // Version 2 cache with exchangeToken retains its loadedAt timestamp
+    // Version 2 (no futures) still loads, but is refreshed on first use so futures get mapped
+    const entries = [{ sym: 'RELIANCE', key: 'NSE_EQ|INE002A01018', exchangeToken: '2885', name: 'Reliance Industries', isin: 'INE002A01018', lotSize: 1 }];
+    fs.writeFileSync(cacheFile, JSON.stringify({ version: 2, loadedAt: Date.now(), entries }));
+    assert.equal(client.loadCachedInstruments(), true);
+    assert.equal(client.instrumentsLoadedAt, 0);
+
+    // Version 3 cache with exchangeToken and futures retains its loadedAt timestamp
     const freshTs = Date.now();
-    fs.writeFileSync(
-      cacheFile,
-      JSON.stringify({
-        version: 2,
-        loadedAt: freshTs,
-        entries: [{ sym: 'RELIANCE', key: 'NSE_EQ|INE002A01018', exchangeToken: '2885', name: 'Reliance Industries', isin: 'INE002A01018', lotSize: 1 }],
-      })
-    );
+    const now = Date.now();
+    const futures = {
+      RELIANCE: [
+        { key: 'NSE_FO|1', expiry: now - 86400000, lot: 500 },
+        { key: 'NSE_FO|2', expiry: now + 5 * 86400000, lot: 500 },
+        { key: 'NSE_FO|3', expiry: now + 35 * 86400000, lot: 500 },
+        { key: 'NSE_FO|4', expiry: now + 65 * 86400000, lot: 500 },
+      ],
+    };
+    fs.writeFileSync(cacheFile, JSON.stringify({ version: 3, loadedAt: freshTs, entries, futures }));
     assert.equal(client.loadCachedInstruments(), true);
     assert.equal(client.instrumentsLoadedAt, freshTs);
     assert.equal(client.instrumentBySymbol.get('RELIANCE')?.exchangeToken, '2885');
+    // expired contract skipped; near + next month only
+    assert.deepEqual(client.activeFutures('reliance', now).map(f => f.key), ['NSE_FO|2', 'NSE_FO|3']);
+    // live OI needs every active contract
+    client.futureTicks.set('NSE_FO|2', { oi: 1000, ltp: 1, cp: 1, ts: now });
+    assert.equal(client.liveFuturesOi('RELIANCE', now), null);
+    client.futureTicks.set('NSE_FO|3', { oi: 250, ltp: 1, cp: 1, ts: now });
+    assert.equal(client.liveFuturesOi('RELIANCE', now).oi, 1250);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

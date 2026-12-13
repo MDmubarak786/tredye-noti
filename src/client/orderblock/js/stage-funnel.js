@@ -622,9 +622,13 @@ function drawPlume(M, G, wrap) {
     ctx.restore();
     M.breadth = br;
     evLabels.push({ s: { c: br.now >= 0 ? 1 : -1 }, y: yOf(br.now), text: `breadth ${br.up}↑ ${br.down}↓`, rgb: '232,241,255' });
+    // what is behind the move, from futures OI: new longs, shorts covering, new shorts, longs exiting
+    const mix = obOiMix(M);
+    if (mix) evLabels.push({ s: { c: br.now >= 0 ? 1 : -1 }, y: yOf(br.now) + 1, mix });
   }
   // labels sit just inside their lane's end; names ending at nearly the same % would print on top of
   // each other, so they stack one line apart, kept inside the funnel
+  document.getElementById('oiMixHit')?.remove();
   if (evLabels.length && S.tier3 && !S.noText) {
     const fs = 8.5 * S.tx, gap = fs + 3;
     ctx.font = `700 ${fs}px ${FONT_NUM}`; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
@@ -638,6 +642,7 @@ function drawPlume(M, G, wrap) {
     const over = evLabels[evLabels.length - 1].y - (G.T1 - gap / 2); if (over > 0) evLabels.forEach(l => { l.y -= over; });
     const under = (G.T0 + gap / 2) - evLabels[0].y; if (under > 0) evLabels.forEach(l => { l.y += under; });
     evLabels.forEach(l => {
+      if (l.mix) { oiMixHit(wrap, drawOiMix(ctx, l.mix, 584, l.y, fs), l.mix); return; }
       const rgb = l.rgb || (l.pick ? SCHI[l.s.side] : l.s.surge ? SURGE_RGB : EVENT_RGB);
       const mark = l.pick ? `#${l.s.pick} ` : l.s.surge ? '▲ ' : '⊘ ';
       const txt = l.text || mark + l.s.s + ' ' + pctStr(l.s.c), tw = ctx.measureText(txt).width;
@@ -686,6 +691,45 @@ function drawWalls(M, G, wrap) {
   return cv;
 }
 
+/* OI build-up mix across the stocks whose OI change is real (from their futures): counts of long
+   build-up, short covering, short build-up and long unwinding. null when too few have real OI. */
+const OI_MIX = [
+  ['LONG BUILD-UP', 'long', '61,220,132'],
+  ['SHORT COVERING', 'cover', '150,235,190'],
+  ['SHORT BUILD-UP', 'short', '255,77,94'],
+  ['LONG UNWINDING', 'unwind', '255,160,150'],
+];
+function obOiMix(M) {
+  const use = (M.lanes || []).filter(s => s.oiReal && s.bu);
+  if (use.length < 20) return null;
+  const n = OI_MIX.map(([k]) => use.filter(s => s.bu === k).length);
+  const tot = n.reduce((a, b) => a + b, 0);
+  return tot ? { n, tot } : null;
+}
+/* a stacked bar (right edge at x, centred on y): one segment per build-up, its count inside when it fits */
+function drawOiMix(ctx, mix, xr, y, fs) {
+  const W = 168, h = fs + 3, lab = 'OI', lw = ctx.measureText(lab).width + 5;
+  const x0 = xr - W;
+  ctx.fillStyle = 'rgba(5,8,13,.78)'; roundRect(ctx, x0 - lw - 4, y - h / 2 - 1, W + lw + 7, h + 2, 2); ctx.fill();
+  ctx.fillStyle = 'rgba(232,241,255,.9)'; ctx.textAlign = 'left'; ctx.fillText(lab, x0 - lw, y);
+  let x = x0;
+  mix.n.forEach((c, i) => {
+    const w = (W * c) / mix.tot; if (w <= 0) return;
+    ctx.fillStyle = `rgba(${OI_MIX[i][2]},.85)`; ctx.fillRect(x, y - h / 2, Math.max(1, w - 1), h);
+    if (w > ctx.measureText(String(c)).width + 4) { ctx.fillStyle = 'rgba(5,8,13,.95)'; ctx.textAlign = 'center'; ctx.fillText(String(c), x + w / 2, y + 0.5); }
+    x += w;
+  });
+  ctx.textAlign = 'right';
+  return { x: x0 - lw - 4, y: y - h / 2 - 1, w: W + lw + 7, h: h + 2 };
+}
+/* the bar is canvas, so a transparent box over it carries the hover text */
+function oiMixHit(wrap, r, mix) {
+  const d = el('div', '', wrap); d.id = 'oiMixHit';
+  css(d, { position: 'absolute', left: r.x, top: r.y, width: r.w, height: r.h, zIndex: 6, cursor: 'help' });
+  d.title = 'Futures OI build-up (near + next month vs previous close):\n' +
+    OI_MIX.map(([k], i) => `${k.toLowerCase()}: ${mix.n[i]}`).join('\n') +
+    `\n${mix.tot} stocks with futures`;
+}
 /* market breadth from the real lanes: at each of the 125 three-minute steps, (up − down) / n.
    `now` is the latest value, `up` / `down` the counts at NOW. null when no lane has a real path. */
 function obBreadth(M) {

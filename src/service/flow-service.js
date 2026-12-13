@@ -12,6 +12,7 @@ const { locateActionableOB } = require('../engine/orderblocks');
 const { compactIntradayPath } = require('../engine/intraday-path');
 const { LivePathTracker, sessionDay, sessionLive, istDay } = require('../engine/live-path');
 const { tapeFlowStats } = require('../engine/tape-flow');
+const { dailyOiSeries, stockOi } = require('../engine/oi-buildup');
 const {
   buildOrderBlockRealData,
   getDirectionalFlowMetrics,
@@ -77,6 +78,125 @@ class TredyeFlowService {
     this.livePathsDir = path.join(options.dbPath ? path.dirname(options.dbPath) : path.join(process.cwd(), 'data'), 'live-candles');
     this.livePathsSavedAt = 0;
     this.loadLivePaths();
+    // prior-session OI per futures contract (Upstox daily candles), fetched once per session
+    this.futOiDir = path.join(path.dirname(this.livePathsDir), 'futures-oi');
+    this.futOi = { day: null, byKey: {}, at: {} };
+    this.seedingFutOi = false;
+    this.loadFuturesOi();
+  }
+
+  futOiFile(day = sessionDay(Date.now())) {
+    return path.join(this.futOiDir, `${day}.json`);
+  }
+
+  loadFuturesOi() {
+    const day = sessionDay(Date.now());
+    if (this.futOi.day === day) return;
+    this.futOi = { day, byKey: {}, at: {} };
+    try {
+      const file = this.futOiFile(day);
+      if (fs.existsSync(file)) {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (raw && raw.day === day && raw.byKey) this.futOi = { day, byKey: raw.byKey, at: raw.at || {} };
+      }
+    } catch {
+      // refetch
+    }
+  }
+
+  saveFuturesOi() {
+    try {
+      fs.mkdirSync(this.futOiDir, { recursive: true });
+      const file = this.futOiFile(this.futOi.day);
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(this.futOi));
+      fs.renameSync(`${file}.tmp`, file);
+    } catch {
+      // keep it in memory
+    }
+  }
+
+  /**
+   * Daily OI history for each stock's near + next-month futures, so live OI can be compared with the
+   * previous session's close. One request per contract (about 3 weeks of daily candles), once per
+   * session, one at a time ~4 a second, never alongside the tape backfill; a 429 pauses for 2 minutes.
+   * After the close it is fetched again (hourly) until the session's own official close OI appears.
+   */
+  async seedFuturesOi(symbols) {
+    if (this.seedingFutOi || this.seedingLivePaths || !this.upstox?.isConnected() || Date.now() < this.seedRetryAt) return;
+    this.loadFuturesOi();
+    const day = this.futOi.day;
+    const from = new Date(Date.parse(`${day}T00:00:00Z`) - 21 * 86400000).toISOString().slice(0, 10);
+    const now = Date.now();
+    const closed = !sessionLive(now);
+    const todo = [];
+    for (const sym of symbols) {
+      for (const f of this.upstox.activeFutures(sym, now)) {
+        const s = this.futOi.byKey[f.key];
+        const awaitingClose = closed && s && !s.some(r => r.d === day) && now - (this.futOi.at[f.key] || 0) > 3600000;
+        if (!s || awaitingClose) todo.push(f.key);
+      }
+    }
+    if (!todo.length) return;
+    this.seedingFutOi = true;
+    let n = 0;
+    try {
+      for (const key of todo) {
+        try {
+          const candles = await this.upstox.fetchDailyCandlesByKey(key, from, day);
+          // the session's own close OI only counts once the session is over (never a partial day)
+          this.futOi.byKey[key] = dailyOiSeries(candles || []).filter(r => closed || r.d !== day);
+          this.futOi.at[key] = Date.now();
+          if (++n % 25 === 0) this.saveFuturesOi();
+        } catch (err) {
+          if (err.status === 429 || err.status === 401) {
+            this.seedRetryAt = Date.now() + 120000;
+            break;
+          }
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+    } finally {
+      this.seedingFutOi = false;
+      if (n) this.saveFuturesOi();
+    }
+  }
+
+  /**
+   * Live OI change and build-up from each stock's futures (near + next month): current OI from the
+   * feed (or the session's daily close OI once it is over) against the previous session's close.
+   * Replaces the Tredye feed's OI change and build-up, which are only as fresh as that feed; when
+   * neither is current, those stale values are dropped. Returns how many stocks have live OI.
+   */
+  applyLiveOi(stocks) {
+    this.loadFuturesOi();
+    const now = Date.now();
+    const day = this.futOi.day;
+    const asof = this.state.orderflowMeta?.asof ? this.state.orderflowMeta.asof * 1000 : 0;
+    const tredyeCurrent = Boolean(asof) && istDay(asof) === day;
+    let n = 0;
+    for (const s of stocks) {
+      const contracts = this.upstox?.activeFutures?.(s.symbol, now) || [];
+      const live = contracts.length ? this.upstox.liveFuturesOi(s.symbol, now) : null;
+      const v = stockOi({ contracts, seriesByKey: this.futOi.byKey, live, day, priceChgPct: s.chg_pct });
+      if (v) {
+        s.doi = v.oiChgPct;
+        s.buildup = v.buildup;
+        s.fut_oi = v.oi;
+        s.fut_prev_oi = v.prevOi;
+        s.fut_oi_kind = v.src;
+        s.oi_src = 'UPSTOX_FUT';
+        n++;
+      } else if (s.oi_src === 'UPSTOX_FUT' || !tredyeCurrent) {
+        // never mix: a stock that lost its live answer, or a stale Tredye value, shows no OI
+        s.doi = null;
+        s.buildup = null;
+        s.fut_oi = null;
+        s.fut_prev_oi = null;
+        s.oi_src = null;
+      }
+    }
+    this.state.oiLive = n;
+    return n;
   }
 
   livePathsFile(nowMs = Date.now()) {
@@ -115,7 +235,7 @@ class TredyeFlowService {
    * (429) stops the run and the next try waits 2 minutes.
    */
   async seedLivePaths(symbols) {
-    if (this.seedingLivePaths || !this.upstox?.isConnected() || Date.now() < this.seedRetryAt) return;
+    if (this.seedingLivePaths || this.seedingFutOi || !this.upstox?.isConnected() || Date.now() < this.seedRetryAt) return;
     const now = Date.now();
     const day = sessionDay(now);
     const todo = symbols.filter(s => this.livePaths.needsRefresh(s, now));
@@ -178,6 +298,10 @@ class TredyeFlowService {
       tv: stock.tv ?? null,
       buildup: String(inferredBuildup).toUpperCase(),
       doi: stock.doi ?? null,
+      futOi: stock.fut_oi ?? null,
+      futPrevOi: stock.fut_prev_oi ?? null,
+      futOiKind: stock.fut_oi_kind || null,
+      oiSrc: stock.oi_src || null,
       imb: flow.imb,
       rupeeFlowCr: Number(flow.rupeeFlowCr.toFixed(2)),
       side: flow.side,
@@ -350,12 +474,16 @@ class TredyeFlowService {
       const lanePath = compactIntradayPath(this.livePaths.candles(c.symbol, Date.now(), 3), c.prev || prev, 3, { day: sessionDay(Date.now()) });
       if (lanePath) item.q = lanePath;
       // real flow fields for the hover readout (the page used to model OI and Δ)
-      const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+      // a missing value stays null (Number(null) is 0, which would read as a real "+0.0%")
+      const num = v => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
       item.f = {
         vw: num(c.vwap),
         poc: num(c.poc),
         bp: num(c.buyPct),
         oi: num(c.doi),
+        oiN: num(c.futOi),
+        oiP: num(c.futPrevOi),
+        oiK: c.futOiKind || null,
         imb: num(c.imb),
         cvd: num(c.cvd),
       };
@@ -422,6 +550,8 @@ class TredyeFlowService {
         flowAsof: this.state.orderflowMeta?.asof ? this.state.orderflowMeta.asof * 1000 : null,
         // POC / CVD / buy % behind the flow checks: today's tape when the Tredye feed is stale
         flowSource: this.state.flowSource || 'TREDYE',
+        // stocks whose OI change / build-up come from their live futures (near + next month)
+        oiLive: this.state.oiLive || 0,
         realLanes: stocksOut.filter(s => s.q).length,
         // the session the lanes and charts show: today while it trades, else the last trading session
         session: sessionDay(Date.now()),
@@ -584,7 +714,10 @@ class TredyeFlowService {
       // keep the current session's tape complete: today's while it trades (and refreshed after the
       // close), else the last trading session's, fetched once if it was never saved
       if (this.upstox?.isConnected()) {
-        this.seedLivePaths(stocks.map(s => s.symbol)).catch(() => {});
+        const syms = stocks.map(s => s.symbol);
+        this.seedLivePaths(syms)
+          .then(() => this.seedFuturesOi(syms))
+          .catch(() => {});
       }
       this.saveLivePaths();
       for (const s of stocks) {
@@ -596,6 +729,7 @@ class TredyeFlowService {
       }
 
       this.applyTapeFlow(stocks);
+      this.applyLiveOi(stocks);
       const ranked = scoreAndRankUniverse(stocks, this.buildScoreOptions());
       this.state.flowBySymbol = ranked.bySymbol;
       this.state.sectors = ranked.sectors;
@@ -905,6 +1039,7 @@ class TredyeFlowService {
     const stocks = [...this.state.stocksBySymbol.values()];
     if (stocks.length === 0) return;
     this.applyTapeFlow(stocks);
+    this.applyLiveOi(stocks);
     const ranked = scoreAndRankUniverse(stocks, this.buildScoreOptions());
     this.state.flowBySymbol = ranked.bySymbol;
     this.state.sectors = ranked.sectors;
@@ -919,7 +1054,8 @@ class TredyeFlowService {
     const syms = symbols || [...this.state.stocksBySymbol.keys()];
     if (syms.length === 0) return false;
 
-    return this.upstox.startWebSocket(syms, (ticks, marketStatus) => {
+    return this.upstox.startWebSocket(syms, (ticks, marketStatus, extra) => {
+      if (extra?.futures) this.pendingFutTicks = true;
       const now = Date.now();
       for (const [sym, q] of Object.entries(ticks)) this.livePaths.tick(sym, q?.ltp, now, q?.volume);
       Object.assign(this.pendingUpstoxTicks, ticks);
@@ -928,7 +1064,9 @@ class TredyeFlowService {
         this.upstoxTickTimer = null;
         const batch = this.pendingUpstoxTicks;
         this.pendingUpstoxTicks = {};
-        if (this.mergeUpstoxTicks(batch) > 0) {
+        const futMoved = this.pendingFutTicks;
+        this.pendingFutTicks = false;
+        if (this.mergeUpstoxTicks(batch) > 0 || futMoved) {
           this.state.sourceMode = 'UPSTOX_LIVE';
           this.recomputeFromCurrentStocks();
           this.broadcast('upstox_tick', {
