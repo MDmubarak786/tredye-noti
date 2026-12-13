@@ -845,6 +845,22 @@ test('ZerodhaMcpClient supports grouped mcp.kite.trade tools (market, portfolio)
     const bars = await client.fetchOneDayCandles('RELIANCE', 5);
     assert.equal(bars.length, 2);
     assert.equal(bars[1].c, 1284.7);
+
+    // Legacy symbol alias (TATAMOTORS -> TMCV) resolves key and token cleanly
+    client._ingestInstrumentRecords([
+      {
+        instrument_token: 194504193,
+        exchange_token: '7597',
+        tradingsymbol: 'TMCV',
+        name: 'TATA MOTORS',
+        lot_size: 1,
+        instrument_type: 'EQ',
+        segment: 'NSE',
+        exchange: 'NSE',
+      },
+    ]);
+    assert.equal(client.getInstrumentKey('TATAMOTORS'), 'NSE:TMCV');
+    assert.equal(client.getInstrumentToken('TATAMOTORS'), 194504193);
   } finally {
     await new Promise(resolve => groupedServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });

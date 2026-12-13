@@ -18,12 +18,13 @@ function tapeFlowStats(candles, { bins = 60, minBars = 5 } = {}) {
   const bars = candles.filter(c => Array.isArray(c) && Number.isFinite(c[2]) && Number.isFinite(c[3]) && Number.isFinite(c[4]) && c[5] > 0);
   if (bars.length < minBars) return null;
 
-  let lo = Infinity, hi = -Infinity, volume = 0, up = 0, down = 0, cvd = 0;
+  let lo = Infinity, hi = -Infinity, volume = 0, pv = 0, up = 0, down = 0, cvd = 0;
   let prevClose = null;
   for (const c of bars) {
     lo = Math.min(lo, c[3]);
     hi = Math.max(hi, c[2]);
     volume += c[5];
+    pv += ((c[2] + c[3] + c[4]) / 3) * c[5];
     const dir = c[4] > c[1] ? 1 : c[4] < c[1] ? -1 : prevClose === null ? 0 : c[4] > prevClose ? 1 : c[4] < prevClose ? -1 : 0;
     if (dir > 0) up += c[5];
     else if (dir < 0) down += c[5];
@@ -53,6 +54,7 @@ function tapeFlowStats(candles, { bins = 60, minBars = 5 } = {}) {
 
   return {
     poc: Math.round(poc * 100) / 100,
+    vwap: volume > 0 ? Math.round((pv / volume) * 100) / 100 : null,
     cvd: Math.round(cvd),
     buyPct: up + down > 0 ? Math.round((up / (up + down)) * 10000) / 100 : null,
     volume: Math.round(volume),

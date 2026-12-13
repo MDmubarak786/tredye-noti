@@ -12,6 +12,10 @@ const { McpTransportClient, extractFirstUrl, isAuthErrorText } = require('./mcp-
 const DEFAULT_MCP_URL = 'https://mcp.kite.trade/mcp';
 const KITE_INSTRUMENTS_NSE_URL = 'https://api.kite.trade/instruments/NSE';
 const KITE_INSTRUMENTS_NFO_URL = 'https://api.kite.trade/instruments/NFO';
+// Renamed NSE tickers kept in older watchlists/fixtures -> current Kite tradingsymbol
+const LEGACY_SYMBOL_ALIASES = {
+  TATAMOTORS: 'TMCV',
+};
 
 function parseArgsEnv(raw) {
   if (Array.isArray(raw)) return raw.map(String);
@@ -1031,8 +1035,17 @@ class ZerodhaMcpClient {
     }
   }
 
-  getInstrumentKey(symbol) {
+  _resolveEffectiveSymbol(symbol) {
     const sym = String(symbol || '').toUpperCase().trim();
+    if (!sym) return '';
+    if (this.instrumentBySymbol.has(sym)) return sym;
+    const alias = LEGACY_SYMBOL_ALIASES[sym];
+    if (alias && this.instrumentBySymbol.has(alias)) return alias;
+    return sym;
+  }
+
+  getInstrumentKey(symbol) {
+    const sym = this._resolveEffectiveSymbol(symbol);
     if (!sym) return null;
     return this.instrumentBySymbol.get(sym)?.key || `NSE:${sym}`;
   }
@@ -1042,7 +1055,8 @@ class ZerodhaMcpClient {
     if (!raw) return null;
     if (/^\d+$/.test(raw)) return Number(raw);
     const upper = raw.toUpperCase();
-    const sym = upper.includes(':') ? upper.split(':')[1] : upper;
+    const rawSym = upper.includes(':') ? upper.split(':')[1] : upper;
+    const sym = this._resolveEffectiveSymbol(rawSym);
     const eq = this.instrumentBySymbol.get(sym);
     if (eq?.instrumentToken && (!upper.startsWith('NFO:'))) return eq.instrumentToken;
     for (const fList of this.futuresBySymbol.values()) {
@@ -1054,7 +1068,8 @@ class ZerodhaMcpClient {
   }
 
   activeFutures(symbol, nowMs = Date.now()) {
-    const list = this.futuresBySymbol.get(String(symbol || '').toUpperCase().trim()) || [];
+    const eff = this._resolveEffectiveSymbol(symbol);
+    const list = this.futuresBySymbol.get(eff) || [];
     return list.filter(f => f.expiry > nowMs).slice(0, 2);
   }
 
@@ -1344,7 +1359,7 @@ class ZerodhaMcpClient {
     return work;
   }
 
-  async fetchOneDayCandlesBatch(symbols = [], interval = 5, { concurrency = 6, ttlMs = 45000 } = {}) {
+  async fetchOneDayCandlesBatch(symbols = [], interval = 5, { concurrency = 2, ttlMs = 45000, delayMs = 80 } = {}) {
     const out = new Map();
     if (!this.isConnected() || !Array.isArray(symbols) || symbols.length === 0) return out;
     await this.ensureInstruments();
@@ -1366,6 +1381,9 @@ class ZerodhaMcpClient {
         const sym = unique[cursor++];
         const bars = await this.fetchOneDayCandles(sym, interval, { ttlMs });
         if (bars && bars.length > 0) out.set(sym, bars);
+        if (delayMs > 0 && cursor < unique.length) {
+          await new Promise(r => setTimeout(r, delayMs));
+        }
       }
     });
     await Promise.all(workers);

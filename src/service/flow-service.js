@@ -476,14 +476,17 @@ class TredyeFlowService {
     const maxContendersPerSide = normSector !== 'ALL' ? Math.min(20, Math.max(3, rawBulls.length)) : 20;
     const maxBearContenders = normSector !== 'ALL' ? Math.min(20, Math.max(3, rawBears.length)) : 20;
 
-    const chartSymbols = [
-      ...rawBulls.slice(0, maxContendersPerSide).map(c => c.symbol),
-      ...rawBears.slice(0, maxBearContenders).map(c => c.symbol),
-    ];
+    const topBullSyms = rawBulls.slice(0, maxContendersPerSide).map(c => c.symbol);
+    const topBearSyms = rawBears.slice(0, maxBearContenders).map(c => c.symbol);
+    const chartSymbols = [];
+    const maxLen = Math.max(topBullSyms.length, topBearSyms.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < topBullSyms.length) chartSymbols.push(topBullSyms[i]);
+      if (i < topBearSyms.length) chartSymbols.push(topBearSyms[i]);
+    }
     // Chart candles (5-minute) come from the same live 1-minute tape as the funnel lanes, so a
     // stock's chart and its lane are the same data. Only stocks the tape has not backfilled yet
-    // fall back to a per-snapshot Upstox request (that request was ~40 a minute and the main
-    // cause of HTTP 429s).
+    // fall back to a per-snapshot broker request (interleaved bull/bear so neither side starves).
     const nowMs = Date.now();
     const candleMap = new Map();
     const needFetch = [];
@@ -495,7 +498,8 @@ class TredyeFlowService {
     }
     const broker = this.getBrokerClient();
     if (broker?.isConnected() && needFetch.length > 0) {
-      const fetched = await broker.fetchOneDayCandlesBatch(needFetch, 5, { concurrency: 4, ttlMs: 45000 });
+      const batchConc = broker.provider === 'zerodha_mcp' ? 2 : 4;
+      const fetched = await broker.fetchOneDayCandlesBatch(needFetch, 5, { concurrency: batchConc, ttlMs: 45000 });
       for (const [sym, bars] of fetched) candleMap.set(sym, bars);
     }
 
@@ -800,7 +804,13 @@ class TredyeFlowService {
       // keep the current session's tape complete: today's while it trades (and refreshed after the
       // close), else the last trading session's, fetched once if it was never saved
       if (broker?.isConnected()) {
-        const syms = stocks.map(s => s.symbol);
+        const bullSyms = stocks.filter(s => Number(s.chg_pct || 0) >= 0).sort((a, b) => Math.abs(b.chg_pct || 0) - Math.abs(a.chg_pct || 0)).map(s => s.symbol);
+        const bearSyms = stocks.filter(s => Number(s.chg_pct || 0) < 0).sort((a, b) => Math.abs(b.chg_pct || 0) - Math.abs(a.chg_pct || 0)).map(s => s.symbol);
+        const syms = [];
+        for (let i = 0; i < Math.max(bullSyms.length, bearSyms.length); i++) {
+          if (i < bullSyms.length) syms.push(bullSyms[i]);
+          if (i < bearSyms.length) syms.push(bearSyms[i]);
+        }
         this.seedLivePaths(syms)
           .then(() => this.seedFuturesOi(syms))
           .catch(() => {});
@@ -1000,7 +1010,12 @@ class TredyeFlowService {
       if (q.prev > 0) s.prev = q.prev;
       if (q.chg_pct !== undefined) s.chg_pct = q.chg_pct;
       else if (s.prev > 0) s.chg_pct = Number((((s.ltp - s.prev) / s.prev) * 100).toFixed(2));
-      if (q.vwap > 0) s.vwap = q.vwap;
+      if (q.vwap > 0) {
+        s.vwap = q.vwap;
+        s.vwap_src = 'LIVE_QUOTE';
+      } else if (q.ltp > 0 && s.vwap_src !== 'LIVE_QUOTE') {
+        s.vwap = null;
+      }
       // buy_pct must be TRADE-side (aggressor) share, never the resting-book ratio, or it
       // duplicates `imb`. Prefer Upstox tick-classified aggressor %, once reliable; otherwise
       // keep the trade-based buy_pct from Tredye. Book ratio is kept for display only.
@@ -1148,6 +1163,7 @@ class TredyeFlowService {
       }
       const v = hit.v;
       s.poc = v.poc;
+      if (!(s.vwap > 0) && v.vwap > 0) s.vwap = v.vwap;
       s.cvd = v.cvd;
       if (!(Number(s.volume) >= v.volume)) s.volume = v.volume;
       if (s.buy_pct_src !== tags.aggr && v.buyPct !== null) {
