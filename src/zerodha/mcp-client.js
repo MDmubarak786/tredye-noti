@@ -142,6 +142,7 @@ class ZerodhaMcpClient {
         : process.env.ZERODHA_REDIRECT_URI || `http://localhost:${process.env.PORT || 4600}/api/zerodha/callback`
     ).trim();
     this.oauthClientId = (options.oauthClientId || '').trim();
+    this.refreshToken = (options.refreshToken || '').trim();
     this.tokenExpiresAt = 0;
     this._pendingOAuth = new Map();
     this.sessionId = (
@@ -231,6 +232,7 @@ class ZerodhaMcpClient {
       if (rawAccess && !this.accessToken) this.accessToken = rawAccess;
       if (raw?.sessionId && !this.sessionId) this.sessionId = String(raw.sessionId);
       if (raw?.oauthClientId && !this.oauthClientId) this.oauthClientId = String(raw.oauthClientId);
+      if (raw?.refreshToken && !this.refreshToken) this.refreshToken = String(raw.refreshToken);
       if (raw?.tokenExpiresAt) this.tokenExpiresAt = Number(raw.tokenExpiresAt);
       if (raw?.sessionAuthenticated && !this.authFailed) {
         this.sessionAuthenticated = true;
@@ -254,6 +256,7 @@ class ZerodhaMcpClient {
             accessToken: this.accessToken || undefined,
             sessionId: this.transport?.sessionId || this.sessionId || undefined,
             oauthClientId: this.oauthClientId || undefined,
+            refreshToken: this.refreshToken || undefined,
             tokenExpiresAt: this.tokenExpiresAt || undefined,
             sessionAuthenticated: Boolean(this.sessionAuthenticated),
             tokenSource: this.tokenSource || undefined,
@@ -272,6 +275,7 @@ class ZerodhaMcpClient {
 
   clearToken() {
     this.accessToken = '';
+    this.refreshToken = '';
     this.sessionId = '';
     this.tokenExpiresAt = 0;
     this.sessionAuthenticated = false;
@@ -606,6 +610,7 @@ class ZerodhaMcpClient {
     }
 
     this.accessToken = normalizeBearerToken(json.access_token);
+    if (json.refresh_token) this.refreshToken = String(json.refresh_token);
     this.tokenExpiresAt = json.expires_in ? Date.now() + Number(json.expires_in) * 1000 : 0;
     this.sessionAuthenticated = true;
     this.authFailed = false;
@@ -1378,6 +1383,7 @@ class ZerodhaMcpClient {
     const workerCount = Math.min(Math.max(1, concurrency), unique.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < unique.length) {
+        if (this.rateLimitedUntil && Date.now() < this.rateLimitedUntil) break;
         const sym = unique[cursor++];
         const bars = await this.fetchOneDayCandles(sym, interval, { ttlMs });
         if (bars && bars.length > 0) out.set(sym, bars);

@@ -726,6 +726,15 @@ class TredyeFlowService {
             orderflowData = sample.orderflow;
             shardResolver = async sh => sample.shards[sh];
             this.state.sourceMode = 'DEMO_FALLBACK';
+          } else if (this.getBrokerClient()?.isConnected()) {
+            // Keep existing stock universe so connected broker (Upstox / Zerodha MCP) still updates quotes & candles
+            orderflowData = {
+              open: this.state.orderflowMeta?.open,
+              asof: this.state.orderflowMeta?.asof,
+              sources: this.state.orderflowMeta?.sources || [],
+              stocks: [...this.state.stocksBySymbol.values()],
+            };
+            shardResolver = async () => null;
           } else {
             this.broadcast('state', this.getPublicState());
             return { ok: false, error: err.message };

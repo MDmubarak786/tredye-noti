@@ -193,13 +193,13 @@ export default function SettingsView() {
           </details>
         </section>
 
-        <section class="card-section" id="zerodhaMcpSection" aria-labelledby="zerodhaMcpHeading">
-          <div class="card-head">
+        <section className="card-section" id="zerodhaMcpSection" aria-labelledby="zerodhaMcpHeading">
+          <div className="card-head">
             <h2 id="zerodhaMcpHeading">Zerodha Kite MCP</h2>
-            <span id="zerodhaStatusBadge" class="status-pill">Not connected</span>
+            <span id="zerodhaStatusBadge" className="status-pill">Not connected</span>
           </div>
 
-          <p id="zerodhaMeta" class="help-text">
+          <p id="zerodhaMeta" className="help-text">
             Connect via Zerodha's Kite Model Context Protocol (MCP) server (<code>https://mcp.kite.trade/mcp</code> or local <code>stdio</code>/<code>sse</code>) for quotes, market depth, historical candles &amp; futures OI.
           </p>
 

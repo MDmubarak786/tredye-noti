@@ -15,6 +15,15 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CLIENT_SETTINGS_DIR = path.resolve(__dirname, '../client/settings');
 const NODE_MODULES_DIR = path.join(process.cwd(), 'node_modules');
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function createDashboardServer(appController) {
   const sseClients = new Set();
 
@@ -166,7 +175,7 @@ function createDashboardServer(appController) {
           .send(
             `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:sans-serif;padding:40px">` +
               `<h2 style="color:#FF3B5C">Upstox Authorization Failed</h2>` +
-              `<p>${String(errorDesc || error)}</p>` +
+              `<p>${escapeHtml(errorDesc || error)}</p>` +
               `<a href="/" style="color:#19E58C">Return to Terminal</a></body>`
           );
       }
@@ -177,7 +186,7 @@ function createDashboardServer(appController) {
       res.send(
         `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:-apple-system,sans-serif;padding:40px">` +
           `<h2 style="color:#19E58C">Upstox Real-Time Feed Connected</h2>` +
-          `<p>Signed in as <strong>${profile.user_name || profile.user_id || 'Upstox User'}</strong>.</p>` +
+          `<p>Signed in as <strong>${escapeHtml(profile.user_name || profile.user_id || 'Upstox User')}</strong>.</p>` +
           `<p>Live quotes &amp; WebSocket V3 feed are now active on your local terminal.</p>` +
           `<div style="margin-top:20px;display:flex;gap:12px">` +
             `<a href="/app/orderblock" style="padding:10px 16px;background:#19E58C;color:#04060A;font-weight:700;border-radius:8px;text-decoration:none">Open Order Block Terminal</a>` +
@@ -244,7 +253,7 @@ function createDashboardServer(appController) {
           .send(
             `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:sans-serif;padding:40px">` +
               `<h2 style="color:#FF3B5C">Zerodha Kite MCP Authorization Failed</h2>` +
-              `<p>${String(errorDesc || error)}</p>` +
+              `<p>${escapeHtml(errorDesc || error)}</p>` +
               `<a href="/app/settings" style="color:#19E58C">Return to Settings</a></body>`
           );
       }
@@ -252,7 +261,7 @@ function createDashboardServer(appController) {
         return res.status(400).send('Missing Zerodha MCP authorization code.');
       }
       const { profile } = await appController.completeZerodhaMcpOAuth(String(code), state ? String(state) : '');
-      const who = profile?.user_name || profile?.user_id || 'Zerodha User';
+      const who = escapeHtml(profile?.user_name || profile?.user_id || 'Zerodha User');
       res.send(
         `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:-apple-system,sans-serif;padding:40px">` +
           `<h2 style="color:#19E58C">Zerodha Kite MCP Connected</h2>` +
