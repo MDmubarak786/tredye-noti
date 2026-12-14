@@ -52,6 +52,8 @@ class UpstoxClient {
         ? options.redirectUri
         : process.env.UPSTOX_REDIRECT_URI || `http://localhost:${process.env.PORT || 4600}/api/upstox/callback`
     ).trim();
+    // REST requests wait without a limit unless this is set (scripts/backtest-ob.js sets 30 s)
+    this.requestTimeoutMs = Number(options.requestTimeoutMs) > 0 ? Number(options.requestTimeoutMs) : 0;
     this.tokenFile = options.tokenFile || path.join(process.cwd(), 'data', 'upstox-token.json');
     this.instrumentsFile =
       options.instrumentsFile || path.join(process.cwd(), 'data', 'upstox-instruments-map.json');
@@ -362,8 +364,13 @@ class UpstoxClient {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`,
       },
+      ...(this.requestTimeoutMs ? { signal: AbortSignal.timeout(this.requestTimeoutMs) } : {}),
     });
-    const json = await res.json().catch(() => ({}));
+    const json = await res.json().catch(err => {
+      // a body cut off by the timeout is a failed request, not an empty answer
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+      return {};
+    });
     return { res, json };
   }
 

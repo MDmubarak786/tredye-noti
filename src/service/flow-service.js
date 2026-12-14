@@ -1111,12 +1111,27 @@ class TredyeFlowService {
     this.ruleTrendRunning = true;
     const root = path.join(__dirname, '..', '..');
     const args = ['--env-file-if-exists=.env', 'scripts/backtest-ob.js', '--days', '90', '--trend', this.ruleTrendFile, '--quiet'];
-    execFile(process.execPath, args, { cwd: root, timeout: 15 * 60000, maxBuffer: 16 << 20 }, err => {
+    const timeout = 15 * 60000;
+    execFile(process.execPath, args, { cwd: root, timeout, maxBuffer: 16 << 20 }, (err, _stdout, stderr) => {
       this.ruleTrendRunning = false;
-      if (err) console.warn(`[rule-trend] refresh failed: ${String(err.message).split('\n')[0]}`);
-      else console.log(`[rule-trend] refreshed through ${this.getObRuleTrend()?.to || '?'}`);
+      if (err) console.warn(`[rule-trend] ${TredyeFlowService.ruleTrendFailure(err, stderr, timeout)}`);
+      else {
+        const note = TredyeFlowService.lastLine(stderr);
+        console.log(`[rule-trend] refreshed through ${this.getObRuleTrend()?.to || '?'}${note ? ` (${note})` : ''}`);
+      }
     });
     return true;
+  }
+
+  static lastLine(text) {
+    return String(text || '').trim().split('\n').pop().trim();
+  }
+
+  /** Why the refresh child failed: timed out, or its exit code and last stderr line (not the command line). */
+  static ruleTrendFailure(err, stderr, timeoutMs) {
+    const why = err.killed ? `timed out after ${Math.round(timeoutMs / 60000)} min` : `exit ${err.code ?? err.signal ?? '?'}`;
+    const detail = TredyeFlowService.lastLine(stderr) || String(err.message || '').split('\n')[0];
+    return `refresh failed (${why}): ${detail}`;
   }
 
   getEdgeReport({ days = 30, includeDemo = false } = {}) {

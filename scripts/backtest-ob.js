@@ -8,6 +8,8 @@
  *
  * Candles are cached per symbol in data/backtest-cache/3m/ (git-ignored), so a rerun with
  * --offline needs no network; an online rerun only fetches the days after the cache ends.
+ * Upstox's historical endpoint has no bars for the current day (even after the close), so once
+ * today's session has closed its bars come from the intraday endpoint.
  * --trend writes the week-by-week edge of each live order-block rule (src/engine/rule-trend.js)
  * to data/ob-rule-trend.json, which the /edge page charts. The universe defaults to the 218 F&O stocks from the running
  * dashboard (http://127.0.0.1:4600), else the symbols already cached.
@@ -22,6 +24,7 @@ const { UpstoxClient } = require('../src/upstox/client');
 const { ZerodhaMcpClient } = require('../src/zerodha/mcp-client');
 const { backtestDay, summarizeEvents, mean } = require('../src/engine/ob-backtest');
 const { ruleTrend } = require('../src/engine/rule-trend');
+const { sessionDay } = require('../src/engine/live-path');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE_DIR = path.join(ROOT, 'data', 'backtest-cache', '3m');
@@ -36,11 +39,46 @@ function arg(name, def) {
 }
 
 const istDate = ms => new Date(ms + IST_MS).toISOString().slice(0, 10);
-/** The last session that has closed by `ms`: today after 15:35 IST, else yesterday (or earlier: no bars). */
-function closedDay(ms) {
+const istMinute = ms => {
   const t = new Date(ms + IST_MS);
-  return t.getUTCHours() * 60 + t.getUTCMinutes() >= 15 * 60 + 35 ? istDate(ms) : istDate(ms - 86400000);
+  return t.getUTCHours() * 60 + t.getUTCMinutes();
+};
+const OPEN_MIN = 9 * 60 + 15;
+const CLOSE_MIN = 15 * 60 + 30;
+const SETTLED_MIN = 15 * 60 + 35; // the session's last 3-minute bar is final by then
+const FULL_DAY_MIN = 15 * 60; // a day whose last bar is earlier was saved (or traded) only in part
+
+/** The last NSE session that had closed by `ms` (today after 15:35 IST); weekends and holidays skipped. */
+function lastClosedSession(ms) {
+  const day = sessionDay(ms);
+  if (day === istDate(ms) && istMinute(ms) < SETTLED_MIN) return sessionDay(Date.parse(`${day}T09:00:00+05:30`));
+  return day;
 }
+
+/** The last IST day `candles` ([sec, o, h, l, c, v], oldest first) hold in full, or '' */
+function lastFullDay(candles) {
+  let partial = '';
+  for (let i = candles.length - 1; i >= 0; i--) {
+    const ms = candles[i][0] * 1000;
+    const m = istMinute(ms);
+    if (m < OPEN_MIN || m >= CLOSE_MIN) continue;
+    const day = istDate(ms);
+    if (day === partial) continue;
+    if (m >= FULL_DAY_MIN) return day;
+    partial = day;
+  }
+  return '';
+}
+
+/**
+ * The last session a cache file holds: its last full day of bars, never past the `to` it was saved
+ * with. Caches saved before this check claimed the current day without its bars (see the header).
+ */
+function cacheCoveredTo(cached) {
+  const last = lastFullDay(cached.candles || []);
+  return cached.to && cached.to < last ? cached.to : last;
+}
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function universe() {
@@ -57,50 +95,61 @@ async function universe() {
   throw new Error('No symbol universe: start the dashboard, pass --symbols, or populate the cache first.');
 }
 
-async function fetchSymbol(broker, sym, fromMs, toMs) {
-  const file = path.join(CACHE_DIR, `${sym}.json`);
-  const cached = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  // `to` is the last session that had CLOSED when the cache was saved, so a mid-session save
-  // never passes for a complete day
-  if (cached && cached.from <= istDate(fromMs) && cached.to >= closedDay(toMs)) return cached.candles;
-  if (arg('offline')) return cached ? cached.candles : null;
+async function fetchSymbol(broker, sym, fromMs, toMs, { cacheDir = CACHE_DIR, offline = Boolean(arg('offline')), pause = sleep } = {}) {
+  const file = path.join(cacheDir, `${sym}.json`);
+  let cached = null;
+  try {
+    cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    // no cache yet, or an unreadable one: fetch the whole window
+  }
+  const want = lastClosedSession(toMs);
+  const coveredTo = cached ? cacheCoveredTo(cached) : '';
+  const startCovered = Boolean(coveredTo && cached.from <= istDate(fromMs));
+  if (startCovered && coveredTo >= want) return cached.candles;
+  if (offline) return cached ? cached.candles : null;
   const key = broker.getInstrumentKey(sym);
   if (!key) return null;
-  // the cache already covers the start: fetch only from its last day (refetched, as it may have
-  // been saved mid-session) to today, and merge
-  const incremental = Boolean(cached && cached.from <= istDate(fromMs));
-  if (incremental) fromMs = Date.parse(`${cached.to}T00:00:00+05:30`);
+  // the cache already covers the start: fetch only from its last full day (refetched, in case it
+  // was saved mid-session) to today, and merge
+  const incremental = startCovered;
+  if (incremental) fromMs = Date.parse(`${coveredTo}T00:00:00+05:30`);
+  const zerodha = broker.provider === 'zerodha_mcp';
+  const gapMs = zerodha ? 360 : incremental ? 250 : 120;
+  const retry = async request => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request();
+      } catch (err) {
+        if (attempt >= 3 || err.status === 401) throw err;
+        await pause(1500 * (attempt + 1));
+      }
+    }
+  };
   const all = [];
   // minute candles: at most ~1 month per request
   for (let end = toMs; end > fromMs; end -= 28 * 86400000) {
     const start = Math.max(fromMs, end - 27 * 86400000);
-    for (let attempt = 0; ; attempt++) {
-      try {
-        let c = [];
-        if (broker.provider === 'zerodha_mcp') {
-          const token = broker.getInstrumentToken(key);
-          if (!token) break;
-          c =
-            (await broker._fetchCandlesByTokenOrKey(
-              key,
-              token,
-              '3minute',
-              `${istDate(start)} 09:15:00`,
-              `${istDate(end)} 15:30:00`
-            )) || [];
-        } else {
-          const url = `/v3/historical-candle/${encodeURIComponent(key)}/minutes/3/${istDate(end)}/${istDate(start)}`;
-          const json = await broker.apiRequest(url);
-          c = broker.normalizeRawCandles(json?.data?.candles) || [];
-        }
-        all.push(...c);
-        break;
-      } catch (err) {
-        if (attempt >= 3 || err.status === 401) throw err;
-        await sleep(1500 * (attempt + 1));
+    const c = await retry(async () => {
+      if (zerodha) {
+        const token = broker.getInstrumentToken(key);
+        if (!token) return [];
+        return (
+          (await broker._fetchCandlesByTokenOrKey(key, token, '3minute', `${istDate(start)} 09:15:00`, `${istDate(end)} 15:30:00`)) || []
+        );
       }
-    }
-    await sleep(broker.provider === 'zerodha_mcp' ? 360 : incremental ? 250 : 120);
+      const json = await broker.apiRequest(`/v3/historical-candle/${encodeURIComponent(key)}/minutes/3/${istDate(end)}/${istDate(start)}`);
+      return broker.normalizeRawCandles(json?.data?.candles) || [];
+    });
+    all.push(...c);
+    await pause(gapMs);
+  }
+  // Upstox's historical endpoint never has the current day: take a closed session's bars from the
+  // intraday endpoint (Kite's historical data already includes them)
+  if (!zerodha && want === istDate(toMs)) {
+    const json = await retry(() => broker.apiRequest(`/v3/historical-candle/intraday/${encodeURIComponent(key)}/minutes/3`));
+    all.push(...(broker.normalizeRawCandles(json?.data?.candles) || []));
+    await pause(gapMs);
   }
   // newest copy of each bar wins (a bar saved mid-session is replaced by the finished one)
   const byTs = new Map();
@@ -108,7 +157,12 @@ async function fetchSymbol(broker, sym, fromMs, toMs) {
   for (const c of all) byTs.set(Math.floor(c.ts / 1000), [Math.floor(c.ts / 1000), c.o, c.h, c.l, c.c, c.v]);
   const candles = [...byTs.values()].sort((a, b) => a[0] - b[0]);
   const from = incremental ? cached.from : istDate(fromMs);
-  fs.writeFileSync(file, JSON.stringify({ symbol: sym, from, to: closedDay(toMs), candles }));
+  // `to` is the last session held in full that had CLOSED when saved, so neither a mid-session
+  // save nor a day the API left out passes for a complete day
+  const last = lastFullDay(candles);
+  // written whole or not at all: a run killed mid-write must not leave a truncated cache
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ symbol: sym, from, to: last < want ? last : want, candles }));
+  fs.renameSync(`${file}.tmp`, file);
   return candles;
 }
 
@@ -180,13 +234,15 @@ async function main() {
 
   // the window's sessions; today's only once it has closed (a part session would cut trades short)
   const firstDay = istDate(fromMs);
-  const lastDay = closedDay(toMs);
+  const lastDay = lastClosedSession(toMs);
 
   const symbols = await universe();
   const providerArg = String(arg('provider', process.env.MARKET_DATA_PROVIDER || 'upstox')).toLowerCase();
   const useZerodha =
     providerArg === 'zerodha-mcp' || providerArg === 'zerodha_mcp' || providerArg === 'zerodha';
-  const up = useZerodha ? new ZerodhaMcpClient() : new UpstoxClient();
+  // a request that stalls (seen right after the close) fails and is retried, rather than hanging
+  // the run until the dashboard's 15-minute limit kills it
+  const up = useZerodha ? new ZerodhaMcpClient() : new UpstoxClient({ requestTimeoutMs: 30000 });
   if (!arg('offline')) {
     if (!up.isConnected()) {
       throw new Error(
@@ -199,6 +255,7 @@ async function main() {
   const events = [];
   let sessions = 0;
   let done = 0;
+  const failed = [];
   const rng = mulberry32(42);
   const queue = symbols.slice();
   const work = async () => {
@@ -209,7 +266,10 @@ async function main() {
         candles = await fetchSymbol(up, sym, fromMs, toMs);
       } catch (err) {
         if (err.status === 401) throw err;
+        failed.push(`${sym}: ${err.message}`);
         process.stderr.write(`\n${sym}: ${err.message}`);
+        // the days already cached still count; the missing ones are fetched on the next run
+        candles = await fetchSymbol(up, sym, fromMs, toMs, { offline: true });
       }
       done += 1;
       if (!arg('quiet')) process.stderr.write(`\r${done}/${symbols.length} symbols`);
@@ -223,6 +283,12 @@ async function main() {
   };
   await Promise.all(Array.from({ length: arg('offline') ? 1 : 2 }, work));
   process.stderr.write('\n');
+  if (failed.length) {
+    const note = `${failed.length}/${symbols.length} symbols could not be refreshed (first: ${failed[0]})`;
+    // more than a few missing would skew the trend and mark the day done: fail, so it is retried
+    if (failed.length > symbols.length * 0.1) throw new Error(`${note}; nothing written`);
+    process.stderr.write(`${note}\n`);
+  }
 
   const dates = [...new Set(events.map(e => e.date))].sort();
   const mid = dates[Math.floor(dates.length / 2)];
@@ -271,7 +337,11 @@ async function main() {
   console.log(`\nbaseline 1st-touch exp ${f2(mean(t1.map(e => e.exp[1.5])))}R over ${t1.length} trades`);
 }
 
-main().catch(err => {
-  console.error(`\n${err.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(err => {
+    console.error(`\n${err.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { lastClosedSession, lastFullDay, cacheCoveredTo, fetchSymbol };
