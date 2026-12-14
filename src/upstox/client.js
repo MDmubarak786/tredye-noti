@@ -7,6 +7,8 @@ const WebSocket = require('ws');
 const protobuf = require('protobufjs');
 const { normalizeBearerToken, decodeJwtClaims, isJwtExpired } = require('./jwt');
 const { AggressorTracker } = require('../engine/aggressor');
+const { socketSilent, silentLimitMs, activeCount } = require('../engine/feed-health');
+const { getMarketStatus } = require('../market/hours');
 
 const UPSTOX_API_BASE = 'https://api.upstox.com';
 const INSTRUMENTS_NSE_URL = 'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz';
@@ -80,6 +82,14 @@ class UpstoxClient {
     this.wsReconnectTimer = null;
     this.wsAttempts = 0;
     this.wsWantedKeys = [];
+    // silent-socket watchdog: stock ticks from the WebSocket only (lastTickAt also moves on REST polls)
+    this.wsTickAt = 0;
+    this.wsTickAtBySymbol = new Map();
+    this.wsEquityKeys = 0;
+    this.wsOpenedAt = 0;
+    this.wsSilentStreak = 0;
+    this.wsSilentReconnects = 0;
+    this.wsWatchdog = null;
     this.onTickCallback = null;
     this.aggressor = new AggressorTracker({ minSamples: 20 });
     this.lastTickAt = 0;
@@ -274,6 +284,10 @@ class UpstoxClient {
       issuedAt: this.issuedAt || null,
       wsConnected: this.wsConnected,
       lastTickAt: this.lastTickAt || null,
+      // the last stock tick from the WebSocket itself (lastTickAt also moves on REST polls)
+      wsTickAt: this.wsTickAt || null,
+      wsActiveStocks: activeCount(this.wsTickAtBySymbol, Date.now()),
+      wsSilentReconnects: this.wsSilentReconnects,
       instrumentsMapped: this.instrumentBySymbol.size,
       futuresMapped: this.futuresBySymbol.size,
       futuresLive: this.futureTicks.size,
@@ -872,6 +886,7 @@ class UpstoxClient {
       }
     }
     this.wsWantedKeys = [...keys.slice(0, 500), ...futKeys].slice(0, 1500);
+    this.wsEquityKeys = Math.min(keys.length, 500);
     if (this.wsWantedKeys.length === 0) return false;
 
     this.stopWebSocket(false);
@@ -898,6 +913,8 @@ class UpstoxClient {
         this.wsConnected = true;
         this.wsAttempts = 0;
         this.lastError = null;
+        this.wsOpenedAt = Date.now();
+        this.startWsWatchdog();
 
         // Subscribe in batches of 100 in full mode
         for (let i = 0; i < this.wsWantedKeys.length; i += 100) {
@@ -976,6 +993,7 @@ class UpstoxClient {
               };
             }
 
+            this.wsTickAtBySymbol.set(sym, Date.now());
             ticks[sym] = {
               symbol: sym,
               ltp,
@@ -1004,7 +1022,10 @@ class UpstoxClient {
           }
 
           if (count > 0 || futCount > 0) {
-            if (count > 0) this.lastTickAt = Date.now();
+            if (count > 0) {
+              this.lastTickAt = Date.now();
+              this.wsTickAt = this.lastTickAt;
+            }
             if (typeof this.onTickCallback === 'function') {
               this.onTickCallback(ticks, this.marketStatus, { futures: futCount });
             }
@@ -1035,10 +1056,45 @@ class UpstoxClient {
     }
   }
 
+  /** Every 10 s: an open socket with no stock tick for too long in market hours is reconnected. */
+  startWsWatchdog() {
+    if (this.wsWatchdog) return;
+    this.wsWatchdog = setInterval(() => this.checkWsSilence(), 10000);
+    this.wsWatchdog.unref?.();
+  }
+
+  checkWsSilence(nowMs = Date.now()) {
+    const active = activeCount(this.wsTickAtBySymbol, nowMs);
+    const marketOpen = Boolean(getMarketStatus(new Date(nowMs)).open);
+    // a healthy minute clears the backoff
+    if (active >= Math.max(5, Math.ceil(this.wsEquityKeys * 0.1))) this.wsSilentStreak = 0;
+    const silent = socketSilent({
+      marketOpen,
+      connected: Boolean(this.ws && this.wsConnected),
+      nowMs,
+      openedMs: this.wsOpenedAt,
+      activeStocks: active,
+      subscribed: this.wsEquityKeys,
+      streak: this.wsSilentStreak,
+    });
+    if (!silent) return false;
+    console.warn(`[upstox-ws] open but only ${active}/${this.wsEquityKeys} stocks ticked in the last minute (market open): reconnecting (grace was ${silentLimitMs(this.wsSilentStreak) / 1000}s)`);
+    this.wsSilentStreak += 1;
+    this.wsSilentReconnects += 1;
+    this.lastError = `WebSocket went quiet (${active}/${this.wsEquityKeys} stocks ticking); reconnected`;
+    this.stopWebSocket(false);
+    this.connectWebSocketInternal().catch(() => {});
+    return true;
+  }
+
   stopWebSocket(clearWanted = true) {
     clearTimeout(this.wsReconnectTimer);
     this.wsReconnectTimer = null;
-    if (clearWanted) this.wsWantedKeys = [];
+    if (clearWanted) {
+      this.wsWantedKeys = [];
+      clearInterval(this.wsWatchdog);
+      this.wsWatchdog = null;
+    }
     this.wsConnected = false;
     if (this.ws) {
       const old = this.ws;

@@ -11,7 +11,7 @@ A free, open-source ([MIT](LICENSE)) local alternative to [order-block.com/app/o
 ![Order Block Terminal Walkthrough](docs/demo.gif)
 
 <details>
-<summary>Static screenshots (Dark Mode Inspector &amp; Light Mode)</summary>
+<summary>Static screenshots (Dark Mode Inspector, Light Mode, Edge rule charts)</summary>
 
 | Dark Mode (Hover Inspector &amp; OB Zone) | Light Mode |
 | :---: | :---: |
@@ -61,7 +61,7 @@ Then open **http://localhost:4600** in your browser.
 | `npm start` | Start the live service & dashboard (`node --env-file-if-exists=.env src/index.js`) |
 | `npm run dev` | Same as `npm start` for local development |
 | `npm run dry-run` | Print a single CLI summary of top setups & alerts and exit (`--dry-run`) |
-| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend — 70 tests) |
+| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend — 73 tests) |
 | `npm run backtest:ob` | Backtest order-block retests on Upstox 3-minute history (`--days 90`, `--offline`); a rerun fetches only the days after the cache ends; see [docs/ORDER_BLOCK_BACKTEST.md](docs/ORDER_BLOCK_BACKTEST.md) |
 | `npm run backtest:trend` | Rebuild the week-by-week rule charts on `/edge` (`data/ob-rule-trend.json`); the server also does this after each close |
 | `npm run next:dev` | Run the standalone Next.js App Router UI shell (`src/app/`) on port `3000` |
@@ -216,6 +216,7 @@ A dead feed sends nothing, so the page used to keep showing `WS LIVE` and the la
 One small chart per rule the live ranking applies (`OB_RULES`: zone width, the 2.5 ATR hard filter, staleness, impulse strength, VWAP side, time of day), from the same backtest as `npm run backtest:ob` (`src/engine/rule-trend.js`):
 
 - **Trades:** the live setup only — limit at the zone edge, stop 0.5 × ATR beyond it, first retest, target 1.5R.
+- **Silent-socket watchdog** (`src/upstox/client.js`, rule in `src/engine/feed-health.js`): a WebSocket can stay open while the feed behind it dies — on 14 Dec 2026 the stocks ticking per minute fell from 218 to 1 between 14:10 and 14:14 with no close or error, so the reconnect-on-close never fired and prices updated only from the once-a-minute REST poll. Every 10 s in market hours, if fewer than 10% of the subscribed stocks (and fewer than 5) ticked in the last minute, the socket is dropped and reconnected. Each reconnect gets a grace period before it is judged again — 45 s, doubling with every reconnect that brings nothing back (90 s, 180 s, then every 5 min) — so a real exchange halt is not hammered. `/api/upstox/status` shows `wsTickAt` (last WebSocket tick; `lastTickAt` also moves on REST polls), `wsActiveStocks` and `wsSilentReconnects`.
 - **Lines:** weekly win % (target before stop) of trades that **met** the rule (blue, solid) vs trades that **broke** it (orange, dashed). Hollow points: under 30 trades that week. Shaded: the last 4 weeks. Hover or focus a chart for each week's win %, net R and trade count; the table view lists every number.
 - **Verdict** (met − broken net R over the last 4 weeks, after a 0.05% cost, in standard errors): `holding` (≥ 2 SE ahead), `weakening` (it was ahead over the window, now 1–2 SE behind), `fading` (≥ 2 SE behind: the rule has stopped working), `no edge`, `unclear` (within noise).
 - **Refresh:** after each session closes (once Upstox has its candles, ~15:50 IST), the server re-runs the backtest in a child process, fetching only the missing days into `data/backtest-cache/`.
