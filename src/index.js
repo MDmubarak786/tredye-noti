@@ -1,6 +1,7 @@
 'use strict';
 
 const { TredyeFlowService } = require('./service/flow-service');
+const { ZerodhaMcpClient } = require('./zerodha/mcp-client');
 const {
   buildOrderBlockRealData,
   compareOrderBlockCandidates,
@@ -21,6 +22,7 @@ if (require.main === module) {
 
 module.exports = {
   TredyeFlowService,
+  ZerodhaMcpClient,
   buildOrderBlockRealData,
   compareOrderBlockCandidates,
   computeSetupScore,

@@ -99,6 +99,13 @@ Without live credentials, the app falls back to the built-in **NSE Sample Replay
    ```
    Paste your **API Key** and **API Secret** on `/app/settings` and click **Save & Login with Upstox** (saved locally in `.env`).
 
+### 1b. Alternative: Zerodha Kite MCP (`https://mcp.kite.trade/mcp`)
+Instead of Upstox, you can connect via Zerodha's **Kite Model Context Protocol (MCP)** server:
+1. Open **http://localhost:4600/app/settings** → **Zerodha Kite MCP**.
+2. Keep the default Streamable HTTP URL (`https://mcp.kite.trade/mcp`) or configure `sse` / local `stdio` (`ZERODHA_MCP_COMMAND` + `ZERODHA_MCP_ARGS`).
+3. Click **Login via Kite MCP** to authorize in your Zerodha browser session (or paste a Bearer token), then click **Verify & Activate MCP** (or set `MARKET_DATA_PROVIDER=zerodha_mcp` in `.env`).
+4. For historical backtests with Zerodha MCP, pass `--provider zerodha-mcp` to `npm run backtest:ob`.
+
 ### 2. Tredye Session (`.env`)
 Copy `.env.example` to `.env` and set `TREDYE_EMAIL` + `TREDYE_PASSWORD` (or `TREDYE_COOKIE` from Chrome DevTools `Network` → `/api/orderflow` → `Cookie`).
 

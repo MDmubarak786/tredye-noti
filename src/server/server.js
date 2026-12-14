@@ -15,6 +15,30 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CLIENT_SETTINGS_DIR = path.resolve(__dirname, '../client/settings');
 const NODE_MODULES_DIR = path.join(process.cwd(), 'node_modules');
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isAllowedLocalHost(hostHeader, boundPort) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (boundPort) {
+    if (raw === `localhost:${boundPort}` || raw === `127.0.0.1:${boundPort}` || raw === `[::1]:${boundPort}`) {
+      return true;
+    }
+    if (Number(boundPort) === 80 && (raw === 'localhost' || raw === '127.0.0.1' || raw === '[::1]')) {
+      return true;
+    }
+    return false;
+  }
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(raw);
+}
+
 function createDashboardServer(appController) {
   const sseClients = new Set();
 
@@ -32,6 +56,17 @@ function createDashboardServer(appController) {
   const app = express();
   app.disable('x-powered-by');
   app.set('etag', 'strong');
+
+  const server = http.createServer(app);
+
+  // Reject DNS-rebinding requests whose Host header is not localhost:<port> or 127.0.0.1:<port>
+  app.use((req, res, next) => {
+    const boundPort = server.address()?.port;
+    if (!isAllowedLocalHost(req.headers.host, boundPort)) {
+      return res.status(403).json({ error: 'Forbidden: invalid Host header' });
+    }
+    return next();
+  });
 
   // Gzip / Deflate compression for all HTML, CSS, JS, fonts, and API JSON (skip SSE stream)
   app.use(
@@ -166,7 +201,7 @@ function createDashboardServer(appController) {
           .send(
             `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:sans-serif;padding:40px">` +
               `<h2 style="color:#FF3B5C">Upstox Authorization Failed</h2>` +
-              `<p>${String(errorDesc || error)}</p>` +
+              `<p>${escapeHtml(errorDesc || error)}</p>` +
               `<a href="/" style="color:#19E58C">Return to Terminal</a></body>`
           );
       }
@@ -177,7 +212,7 @@ function createDashboardServer(appController) {
       res.send(
         `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:-apple-system,sans-serif;padding:40px">` +
           `<h2 style="color:#19E58C">Upstox Real-Time Feed Connected</h2>` +
-          `<p>Signed in as <strong>${profile.user_name || profile.user_id || 'Upstox User'}</strong>.</p>` +
+          `<p>Signed in as <strong>${escapeHtml(profile.user_name || profile.user_id || 'Upstox User')}</strong>.</p>` +
           `<p>Live quotes &amp; WebSocket V3 feed are now active on your local terminal.</p>` +
           `<div style="margin-top:20px;display:flex;gap:12px">` +
             `<a href="/app/orderblock" style="padding:10px 16px;background:#19E58C;color:#04060A;font-weight:700;border-radius:8px;text-decoration:none">Open Order Block Terminal</a>` +
@@ -190,6 +225,146 @@ function createDashboardServer(appController) {
 
   app.post('/api/upstox/disconnect', (_req, res) => {
     const status = appController.disconnectUpstox();
+    res.json({ ok: true, status });
+  });
+
+  // Market Data Provider Switch & Zerodha Kite MCP Endpoints
+  app.post('/api/provider', (req, res) => {
+    const provider = req.body?.provider ?? req.body?.marketProvider ?? 'upstox';
+    const out = appController.setMarketProvider(provider);
+    res.json(out);
+  });
+
+  app.get('/api/zerodha/status', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      marketProvider: appController.marketProvider,
+      status: appController.getZerodhaMcpStatus(),
+    });
+  });
+
+  app.post('/api/zerodha/config', (req, res) => {
+    const body = req.body || {};
+    if ('mcpCommand' in body || 'mcpArgs' in body) {
+      return res.status(400).json({
+        ok: false,
+        error: 'mcpCommand and mcpArgs can only be configured via environment variables (.env)',
+      });
+    }
+    let cleanMcpUrl;
+    if (body.mcpUrl !== undefined && String(body.mcpUrl).trim()) {
+      const rawUrl = String(body.mcpUrl).trim();
+      if (/[\r\n\0\u2028\u2029]/.test(rawUrl)) {
+        return res.status(400).json({ ok: false, error: 'ZERODHA_MCP_URL must be a single line' });
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return res.status(400).json({ ok: false, error: 'mcpUrl must use http: or https:' });
+        }
+        cleanMcpUrl = parsed.href;
+      } catch {
+        return res.status(400).json({ ok: false, error: 'Invalid mcpUrl' });
+      }
+    }
+    const allowedTransport =
+      body.mcpTransport !== undefined ? String(body.mcpTransport).trim().toLowerCase() : undefined;
+    if (allowedTransport !== undefined && !['auto', 'http', 'sse'].includes(allowedTransport)) {
+      return res.status(400).json({ ok: false, error: 'mcpTransport must be auto, http, or sse' });
+    }
+    try {
+      const out = appController.updateZerodhaMcpConfig({
+        mcpUrl: cleanMcpUrl,
+        mcpTransport: allowedTransport,
+        apiKey: body.apiKey,
+        apiSecret: body.apiSecret,
+        accessToken: body.accessToken,
+        pollIntervalMs: body.pollIntervalMs,
+        activate: body.activate,
+      });
+      return res.json(out);
+    } catch (err) {
+      const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+      return res.status(status).json({ ok: false, error: err?.message || 'Invalid Zerodha MCP config' });
+    }
+  });
+
+  app.post(
+    '/api/zerodha/login',
+    asyncHandler(async (req, res) => {
+      try {
+        const host = req.get?.('host');
+        const proto = req.protocol || 'http';
+        const redirectUri = host ? `${proto}://${host}/api/zerodha/callback` : undefined;
+        const out = await appController.initiateZerodhaMcpLogin(redirectUri);
+        res.json(out);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+        res.status(status).json({
+          ok: false,
+          error: err?.message || 'Failed to initiate Zerodha MCP login',
+          loginUrl: err?.loginUrl || undefined,
+        });
+      }
+    })
+  );
+
+  app.get(
+    '/api/zerodha/callback',
+    asyncHandler(async (req, res) => {
+      const { code, state, error, error_description: errorDesc } = req.query;
+      if (error) {
+        return res
+          .status(400)
+          .send(
+            `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:sans-serif;padding:40px">` +
+              `<h2 style="color:#FF3B5C">Zerodha Kite MCP Authorization Failed</h2>` +
+              `<p>${escapeHtml(errorDesc || error)}</p>` +
+              `<a href="/app/settings" style="color:#19E58C">Return to Settings</a></body>`
+          );
+      }
+      if (!code) {
+        return res.status(400).send('Missing Zerodha MCP authorization code.');
+      }
+      const { profile } = await appController.completeZerodhaMcpOAuth(String(code), state ? String(state) : '');
+      const who = escapeHtml(profile?.user_name || profile?.user_id || 'Zerodha User');
+      res.send(
+        `<!doctype html><body style="background:#04060A;color:#EEF3FA;font-family:-apple-system,sans-serif;padding:40px">` +
+          `<h2 style="color:#19E58C">Zerodha Kite MCP Connected</h2>` +
+          `<p>Signed in as <strong>${who}</strong>.</p>` +
+          `<p>Live quotes, historical candles &amp; MCP polling are now active on your local terminal.</p>` +
+          `<div style="margin-top:20px;display:flex;gap:12px">` +
+            `<a href="/app/orderblock" style="padding:10px 16px;background:#19E58C;color:#04060A;font-weight:700;border-radius:8px;text-decoration:none">Open Order Block Terminal</a>` +
+            `<a href="/app/settings" style="padding:10px 16px;border:1px solid #2A3444;color:#EEF3FA;border-radius:8px;text-decoration:none">Back to Settings</a>` +
+          `</div>` +
+          `<script>setTimeout(function(){ window.location.href = '/app/orderblock'; }, 1600);</script>` +
+        `</body>`
+      );
+    })
+  );
+
+  app.post(
+    '/api/zerodha/token',
+    asyncHandler(async (req, res) => {
+      try {
+        const token = req.body?.token ?? req.body?.accessToken ?? '';
+        const activate = req.body?.activate !== undefined ? Boolean(req.body.activate) : true;
+        const out = await appController.verifyAndSaveZerodhaMcpSession(token, { activate });
+        res.json(out);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+        res.status(status).json({
+          ok: false,
+          error: err?.message || 'Failed to verify Zerodha MCP session',
+          loginUrl: err?.loginUrl || undefined,
+        });
+      }
+    })
+  );
+
+  app.post('/api/zerodha/disconnect', (_req, res) => {
+    const status = appController.disconnectZerodhaMcp();
     res.json({ ok: true, status });
   });
 
@@ -279,7 +454,6 @@ function createDashboardServer(appController) {
     res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
   });
 
-  const server = http.createServer(app);
   return { server, broadcast };
 }
 

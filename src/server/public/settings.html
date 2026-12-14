@@ -174,6 +174,91 @@
       </details>
     </section>
 
+    <section class="card-section" id="zerodhaMcpSection" aria-labelledby="zerodhaMcpHeading">
+      <div class="card-head">
+        <h2 id="zerodhaMcpHeading">Zerodha Kite MCP</h2>
+        <span id="zerodhaStatusBadge" class="status-pill">Not connected</span>
+      </div>
+
+      <p id="zerodhaMeta" class="help-text">
+        Connect via Zerodha's Kite Model Context Protocol (MCP) server (<code>https://mcp.kite.trade/mcp</code>, Streamable HTTP or HTTP+SSE) for quotes, market depth, historical candles &amp; futures OI.
+      </p>
+
+      <div class="field-row" style="margin-bottom:12px;">
+        <div class="field">
+          <label for="marketProviderSelect">Active Market Data Provider</label>
+          <select id="marketProviderSelect" class="control">
+            <option value="upstox">Upstox API</option>
+            <option value="zerodha_mcp">Zerodha Kite MCP</option>
+          </select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;">
+          <button type="button" id="switchProviderBtn" class="btn-ui">Apply Provider</button>
+        </div>
+      </div>
+
+      <form id="zerodhaMcpForm" aria-label="Zerodha Kite MCP Configuration" method="POST" action="/api/zerodha/config" novalidate>
+        <fieldset class="rule-group">
+          <legend class="visually-hidden">Zerodha MCP Server Settings</legend>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="zerodhaMcpUrl">MCP Server URL</label>
+              <input
+                type="url"
+                id="zerodhaMcpUrl"
+                name="mcpUrl"
+                class="control"
+                value="https://mcp.kite.trade/mcp"
+                placeholder="https://mcp.kite.trade/mcp"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+            <div class="field">
+              <label for="zerodhaMcpTransport">Transport</label>
+              <select id="zerodhaMcpTransport" name="mcpTransport" class="control">
+                <option value="auto">Auto</option>
+                <option value="http">Streamable HTTP</option>
+                <option value="sse">HTTP + SSE</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field full">
+            <label for="zerodhaMcpToken">Bearer / Session Token (optional for hosted OAuth)</label>
+            <div class="input-wrap">
+              <input
+                type="password"
+                id="zerodhaMcpToken"
+                name="token"
+                class="control"
+                placeholder="Paste MCP Bearer Token (or leave blank and click Login via Kite MCP)"
+                autocomplete="new-password"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+              <button
+                type="button"
+                id="toggleZerodhaTokenBtn"
+                class="btn-ui"
+                aria-pressed="false"
+                aria-label="Show Zerodha MCP Token"
+              >Show</button>
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="btn-row">
+          <button type="button" id="zerodhaLoginBtn" class="btn-ui">Login via Kite MCP</button>
+          <button type="submit" id="zerodhaVerifyBtn" class="btn-ui">Verify &amp; Activate MCP</button>
+          <button type="button" id="zerodhaDisconnectBtn" class="btn-ui" hidden>Disconnect</button>
+        </div>
+        <div id="zerodhaStatusMsg" class="form-status" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+
     <section class="card-section" id="fxSection" aria-labelledby="fxHeading">
       <div class="card-head">
         <h2 id="fxHeading">Display &amp; Ambient FX</h2>

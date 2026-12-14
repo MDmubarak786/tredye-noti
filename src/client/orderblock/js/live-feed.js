@@ -66,16 +66,18 @@
       es.addEventListener("state", function (ev) {
         try {
           var st = JSON.parse(ev.data);
-          if (st && st.upstox && st.upstox.lastTickAt && st.upstox.lastTickAt !== lastTickAt) {
-            lastTickAt = st.upstox.lastTickAt;
+          var broker = (st && (st.broker || st.upstox)) || null;
+          if (broker && broker.lastTickAt && broker.lastTickAt !== lastTickAt) {
+            lastTickAt = broker.lastTickAt;
             feed.dataAt = Date.now();
           }
           if (st && st.lastPollAt && st.lastPollAt !== lastPoll) feed.dataAt = Date.now();
-          if (st && st.upstox) {
+          if (broker) {
+            var liveLabel = broker.provider === "zerodha_mcp" ? "MCP LIVE" : "WS LIVE";
             feed.status = {
-              state: st.upstox.tokenExpired ? "EXPIRED" : st.upstox.wsConnected ? "WS LIVE" : "LIVE",
-              mode: st.upstox.wsConnected ? "ws" : "rest",
-              tokenExpired: Boolean(st.upstox.tokenExpired),
+              state: broker.tokenExpired ? "EXPIRED" : broker.wsConnected ? liveLabel : "LIVE",
+              mode: broker.wsConnected ? "ws" : "rest",
+              tokenExpired: Boolean(broker.tokenExpired),
             };
             if (typeof feed.onStatus === "function") feed.onStatus(feed.status);
           }

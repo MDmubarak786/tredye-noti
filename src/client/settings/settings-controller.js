@@ -282,6 +282,56 @@
     if (disBtn) disBtn.hidden = !(u.connected || u.hasToken);
   };
 
+  let zerodhaTransportDirty = false;
+  let zerodhaServerTransport = 'auto';
+
+  const renderZerodhaStatus = (z, activeProvider) => {
+    const badge = document.getElementById('zerodhaStatusBadge');
+    const meta = document.getElementById('zerodhaMeta');
+    const urlInput = document.getElementById('zerodhaMcpUrl');
+    const transportSel = document.getElementById('zerodhaMcpTransport');
+    const providerSel = document.getElementById('marketProviderSelect');
+    const disBtn = document.getElementById('zerodhaDisconnectBtn');
+
+    if (providerSel && activeProvider) providerSel.value = activeProvider;
+    if (urlInput && z.mcpUrl && document.activeElement !== urlInput) urlInput.value = z.mcpUrl;
+    if (z.mcpTransport) zerodhaServerTransport = z.mcpTransport;
+    if (transportSel && z.mcpTransport && document.activeElement !== transportSel) {
+      transportSel.value = ['auto', 'http', 'sse'].includes(z.mcpTransport) ? z.mcpTransport : 'auto';
+      transportSel.disabled = z.mcpTransport === 'stdio';
+      zerodhaTransportDirty = false;
+    }
+
+    if (badge) {
+      let cls = 'status-pill';
+      let txt = 'Not connected';
+      if (z.connected) {
+        cls += ' ok';
+        txt = `Connected${z.user?.userName ? ' · ' + z.user.userName : ''}${z.wsConnected ? ' · MCP Live' : ''}`;
+      } else if (z.authFailed) {
+        cls += ' err';
+        txt = 'Auth required · Login via Kite MCP';
+      } else if (z.configured) {
+        cls += ' warn';
+        txt = 'Configured · Login / Verify';
+      }
+      if (activeProvider === 'zerodha_mcp') txt += ' · Active';
+      badge.className = cls;
+      badge.textContent = txt;
+    }
+
+    if (meta && z.lastError && z.authFailed) {
+      meta.className = 'help-text is-err';
+      meta.textContent = `Zerodha MCP: ${z.lastError}`;
+    } else if (meta && z.connected) {
+      meta.className = 'help-text';
+      const toolCount = Array.isArray(z.tools) ? z.tools.length : 0;
+      meta.textContent = `Connected via ${z.mcpTransport || 'http'} (${z.mcpUrl || 'mcp.kite.trade'})${toolCount ? ` · ${toolCount} MCP tools discovered` : ''}.`;
+    }
+
+    if (disBtn) disBtn.hidden = !(z.connected || z.hasToken);
+  };
+
   const refreshState = async () => {
     try {
       const res = await fetch('/api/state', { cache: 'no-store' });
@@ -290,6 +340,7 @@
       const u = st.upstox || {};
       upstoxSaved = Boolean(u.hasApiKey && u.configured);
       renderUpstoxStatus(u);
+      renderZerodhaStatus(st.zerodhaMcp || {}, st.marketProvider || 'upstox');
 
       const cfg = st.config || {};
       const setVal = (id, val) => {
@@ -505,6 +556,161 @@
       resetTokenControl(false);
       setFormStatus(tokenStatus, 'Upstox token cleared.', 'ok');
       setFormStatus(upstoxStatus, '');
+      refreshState();
+    });
+  }
+
+  const zerodhaTokenToggle = bindSecretToggle('toggleZerodhaTokenBtn', 'zerodhaMcpToken', 'Zerodha MCP Token');
+  const zerodhaTokenInput = zerodhaTokenToggle?.input || document.getElementById('zerodhaMcpToken');
+  const zerodhaStatusMsg = document.getElementById('zerodhaStatusMsg');
+  const switchProviderBtn = document.getElementById('switchProviderBtn');
+  if (switchProviderBtn) {
+    switchProviderBtn.addEventListener('click', async () => {
+      const provider = document.getElementById('marketProviderSelect')?.value || 'upstox';
+      switchProviderBtn.disabled = true;
+      try {
+        const res = await fetch('/api/provider', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          setFormStatus(
+            zerodhaStatusMsg,
+            `Active provider switched to ${data.marketProvider === 'zerodha_mcp' ? 'Zerodha Kite MCP' : 'Upstox API'}.`,
+            'ok'
+          );
+          refreshState();
+        }
+      } catch {
+        setFormStatus(zerodhaStatusMsg, 'Failed to switch market data provider.', 'err');
+      } finally {
+        switchProviderBtn.disabled = false;
+      }
+    });
+  }
+
+  const zerodhaTransportEl = document.getElementById('zerodhaMcpTransport');
+  if (zerodhaTransportEl) {
+    zerodhaTransportEl.addEventListener('change', () => {
+      zerodhaTransportDirty = true;
+    });
+  }
+
+  const buildZerodhaConfigPayload = () => {
+    const payload = {
+      mcpUrl: document.getElementById('zerodhaMcpUrl')?.value.trim(),
+    };
+    if (zerodhaTransportDirty && zerodhaServerTransport !== 'stdio' && zerodhaTransportEl) {
+      payload.mcpTransport = zerodhaTransportEl.value;
+    }
+    return payload;
+  };
+
+  const zerodhaLoginBtn = document.getElementById('zerodhaLoginBtn');
+  if (zerodhaLoginBtn) {
+    zerodhaLoginBtn.addEventListener('click', async () => {
+      zerodhaLoginBtn.disabled = true;
+      setFormStatus(zerodhaStatusMsg, 'Requesting Kite login URL from Zerodha MCP…');
+      try {
+        const cfgRes = await fetch('/api/zerodha/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildZerodhaConfigPayload()),
+        });
+        const cfgData = await cfgRes.json().catch(() => ({}));
+        if (!cfgRes.ok || cfgData.ok === false) {
+          setFormStatus(zerodhaStatusMsg, cfgData.error || 'Failed to save Zerodha MCP settings.', 'err');
+          return;
+        }
+        const res = await fetch('/api/zerodha/login', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          setFormStatus(zerodhaStatusMsg, data.error || 'Failed to get Kite MCP login URL.', 'err');
+          return;
+        }
+        if (data.loginUrl) {
+          if (data.authMode === 'oauth2') {
+            setFormStatus(zerodhaStatusMsg, 'Redirecting to Zerodha Kite MCP OAuth login…', 'ok');
+            window.location.href = data.loginUrl;
+            return;
+          }
+          window.open?.(data.loginUrl, '_blank', 'noopener');
+          setFormStatus(
+            zerodhaStatusMsg,
+            `Authorize in the opened Kite tab (${data.loginUrl}), then click "Verify & Activate MCP".`,
+            'ok'
+          );
+        } else if (data.connected) {
+          setFormStatus(zerodhaStatusMsg, 'Already authenticated with Zerodha MCP.', 'ok');
+          refreshState();
+        }
+      } catch {
+        setFormStatus(zerodhaStatusMsg, 'Network error contacting Zerodha MCP login endpoint.', 'err');
+      } finally {
+        zerodhaLoginBtn.disabled = false;
+      }
+    });
+  }
+
+  const zerodhaForm = document.getElementById('zerodhaMcpForm');
+  const zerodhaVerifyBtn = document.getElementById('zerodhaVerifyBtn');
+  if (zerodhaForm) {
+    zerodhaForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (zerodhaVerifyBtn) zerodhaVerifyBtn.disabled = true;
+      setFormStatus(zerodhaStatusMsg, 'Connecting & verifying Zerodha MCP session…');
+      try {
+        const cfgRes = await fetch('/api/zerodha/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildZerodhaConfigPayload()),
+        });
+        const cfgData = await cfgRes.json().catch(() => ({}));
+        if (!cfgRes.ok || cfgData.ok === false) {
+          setFormStatus(zerodhaStatusMsg, cfgData.error || 'Failed to save Zerodha MCP settings.', 'err');
+          return;
+        }
+        const res = await fetch('/api/zerodha/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: zerodhaTokenInput?.value.trim() || '',
+            activate: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          setFormStatus(
+            zerodhaStatusMsg,
+            data.error || 'Zerodha MCP verification failed. Click "Login via Kite MCP" first.',
+            'err'
+          );
+          return;
+        }
+        if (zerodhaTokenInput) zerodhaTokenInput.value = '';
+        zerodhaTokenToggle?.reset();
+        setFormStatus(
+          zerodhaStatusMsg,
+          'Zerodha Kite MCP verified & activated! Live quote polling starting.',
+          'ok'
+        );
+        refreshState();
+      } catch {
+        setFormStatus(zerodhaStatusMsg, 'Network error verifying Zerodha MCP session.', 'err');
+      } finally {
+        if (zerodhaVerifyBtn) zerodhaVerifyBtn.disabled = false;
+      }
+    });
+  }
+
+  const zerodhaDisBtn = document.getElementById('zerodhaDisconnectBtn');
+  if (zerodhaDisBtn) {
+    zerodhaDisBtn.addEventListener('click', async () => {
+      await fetch('/api/zerodha/disconnect', { method: 'POST' });
+      if (zerodhaTokenInput) zerodhaTokenInput.value = '';
+      setFormStatus(zerodhaStatusMsg, 'Zerodha MCP session disconnected.', 'ok');
       refreshState();
     });
   }

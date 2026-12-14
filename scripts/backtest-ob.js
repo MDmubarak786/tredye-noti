@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { UpstoxClient } = require('../src/upstox/client');
+const { ZerodhaMcpClient } = require('../src/zerodha/mcp-client');
 const { backtestDay, summarizeEvents, mean } = require('../src/engine/ob-backtest');
 const { ruleTrend } = require('../src/engine/rule-trend');
 
@@ -56,14 +57,14 @@ async function universe() {
   throw new Error('No symbol universe: start the dashboard, pass --symbols, or populate the cache first.');
 }
 
-async function fetchSymbol(up, sym, fromMs, toMs) {
+async function fetchSymbol(broker, sym, fromMs, toMs) {
   const file = path.join(CACHE_DIR, `${sym}.json`);
   const cached = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
   // `to` is the last session that had CLOSED when the cache was saved, so a mid-session save
   // never passes for a complete day
   if (cached && cached.from <= istDate(fromMs) && cached.to >= closedDay(toMs)) return cached.candles;
   if (arg('offline')) return cached ? cached.candles : null;
-  const key = up.getInstrumentKey(sym);
+  const key = broker.getInstrumentKey(sym);
   if (!key) return null;
   // the cache already covers the start: fetch only from its last day (refetched, as it may have
   // been saved mid-session) to today, and merge
@@ -73,11 +74,25 @@ async function fetchSymbol(up, sym, fromMs, toMs) {
   // minute candles: at most ~1 month per request
   for (let end = toMs; end > fromMs; end -= 28 * 86400000) {
     const start = Math.max(fromMs, end - 27 * 86400000);
-    const url = `/v3/historical-candle/${encodeURIComponent(key)}/minutes/3/${istDate(end)}/${istDate(start)}`;
     for (let attempt = 0; ; attempt++) {
       try {
-        const json = await up.apiRequest(url);
-        const c = up.normalizeRawCandles(json?.data?.candles) || [];
+        let c = [];
+        if (broker.provider === 'zerodha_mcp') {
+          const token = broker.getInstrumentToken(key);
+          if (!token) break;
+          c =
+            (await broker._fetchCandlesByTokenOrKey(
+              key,
+              token,
+              '3minute',
+              `${istDate(start)} 09:15:00`,
+              `${istDate(end)} 15:30:00`
+            )) || [];
+        } else {
+          const url = `/v3/historical-candle/${encodeURIComponent(key)}/minutes/3/${istDate(end)}/${istDate(start)}`;
+          const json = await broker.apiRequest(url);
+          c = broker.normalizeRawCandles(json?.data?.candles) || [];
+        }
         all.push(...c);
         break;
       } catch (err) {
@@ -85,7 +100,7 @@ async function fetchSymbol(up, sym, fromMs, toMs) {
         await sleep(1500 * (attempt + 1));
       }
     }
-    await sleep(incremental ? 250 : 120);
+    await sleep(broker.provider === 'zerodha_mcp' ? 360 : incremental ? 250 : 120);
   }
   // newest copy of each bar wins (a bar saved mid-session is replaced by the finished one)
   const byTs = new Map();
@@ -168,9 +183,16 @@ async function main() {
   const lastDay = closedDay(toMs);
 
   const symbols = await universe();
-  const up = new UpstoxClient();
+  const providerArg = String(arg('provider', process.env.MARKET_DATA_PROVIDER || 'upstox')).toLowerCase();
+  const useZerodha =
+    providerArg === 'zerodha-mcp' || providerArg === 'zerodha_mcp' || providerArg === 'zerodha';
+  const up = useZerodha ? new ZerodhaMcpClient() : new UpstoxClient();
   if (!arg('offline')) {
-    if (!up.isConnected()) throw new Error('Upstox is not connected (no token). Use --offline with a populated cache.');
+    if (!up.isConnected()) {
+      throw new Error(
+        `${useZerodha ? 'Zerodha MCP' : 'Upstox'} is not connected (no token). Use --offline with a populated cache.`
+      );
+    }
     await up.ensureInstruments();
   }
 
