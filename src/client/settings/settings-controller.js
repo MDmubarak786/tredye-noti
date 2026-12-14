@@ -485,7 +485,8 @@
         });
         const data = await res.json();
         if (!data.ok || !data.authUrl) {
-          setFormStatus(upstoxStatus, 'Please enter both Upstox API Key and API Secret.', 'err');
+          // a refused save (e.g. "UPSTOX_API_KEY must be a single line") says why; otherwise keys are missing
+          setFormStatus(upstoxStatus, data.error || 'Please enter both Upstox API Key and API Secret.', 'err');
           if (connectBtn) connectBtn.disabled = false;
           return;
         }
