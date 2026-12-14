@@ -1369,11 +1369,17 @@ class TredyeFlowService {
   } = {}) {
     const envUpdates = {};
     if (mcpUrl !== undefined && String(mcpUrl).trim()) envUpdates.ZERODHA_MCP_URL = String(mcpUrl).trim();
-    if (mcpTransport !== undefined && String(mcpTransport).trim()) {
-      const nextTransport = String(mcpTransport).trim().toLowerCase();
-      if (['auto', 'http', 'sse'].includes(nextTransport)) {
-        envUpdates.ZERODHA_MCP_TRANSPORT = nextTransport;
-      }
+    const envStdio =
+      this.zerodhaMcp.mcpTransport === 'stdio' ||
+      String(process.env.ZERODHA_MCP_TRANSPORT || '').trim().toLowerCase() === 'stdio';
+    const nextTransport =
+      !envStdio && mcpTransport !== undefined && String(mcpTransport).trim()
+        ? String(mcpTransport).trim().toLowerCase()
+        : undefined;
+    const appliedTransport =
+      nextTransport && ['auto', 'http', 'sse'].includes(nextTransport) ? nextTransport : undefined;
+    if (appliedTransport) {
+      envUpdates.ZERODHA_MCP_TRANSPORT = appliedTransport;
     }
     if (apiKey !== undefined) envUpdates.ZERODHA_API_KEY = String(apiKey).trim();
     if (apiSecret !== undefined && apiSecret !== '') envUpdates.ZERODHA_API_SECRET = String(apiSecret).trim();
@@ -1386,7 +1392,7 @@ class TredyeFlowService {
     this._saveEnv(envUpdates);
     this.zerodhaMcp.updateConfig({
       mcpUrl,
-      mcpTransport,
+      mcpTransport: appliedTransport,
       apiKey,
       apiSecret,
       accessToken: cleanToken || undefined,

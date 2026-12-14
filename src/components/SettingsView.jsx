@@ -200,7 +200,7 @@ export default function SettingsView() {
           </div>
 
           <p id="zerodhaMeta" className="help-text">
-            Connect via Zerodha's Kite Model Context Protocol (MCP) server (<code>https://mcp.kite.trade/mcp</code> or local <code>stdio</code>/<code>sse</code>) for quotes, market depth, historical candles &amp; futures OI.
+            Connect via Zerodha's Kite Model Context Protocol (MCP) server (<code>https://mcp.kite.trade/mcp</code>, Streamable HTTP or HTTP+SSE) for quotes, market depth, historical candles &amp; futures OI.
           </p>
 
           <div className="field-row" style={{ marginBottom: '12px' }}>

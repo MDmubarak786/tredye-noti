@@ -252,12 +252,18 @@ function createDashboardServer(appController) {
         error: 'mcpCommand and mcpArgs can only be configured via environment variables (.env)',
       });
     }
+    let cleanMcpUrl;
     if (body.mcpUrl !== undefined && String(body.mcpUrl).trim()) {
+      const rawUrl = String(body.mcpUrl).trim();
+      if (/[\r\n\0\u2028\u2029]/.test(rawUrl)) {
+        return res.status(400).json({ ok: false, error: 'ZERODHA_MCP_URL must be a single line' });
+      }
       try {
-        const parsed = new URL(String(body.mcpUrl).trim());
+        const parsed = new URL(rawUrl);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           return res.status(400).json({ ok: false, error: 'mcpUrl must use http: or https:' });
         }
+        cleanMcpUrl = parsed.href;
       } catch {
         return res.status(400).json({ ok: false, error: 'Invalid mcpUrl' });
       }
@@ -267,16 +273,21 @@ function createDashboardServer(appController) {
     if (allowedTransport !== undefined && !['auto', 'http', 'sse'].includes(allowedTransport)) {
       return res.status(400).json({ ok: false, error: 'mcpTransport must be auto, http, or sse' });
     }
-    const out = appController.updateZerodhaMcpConfig({
-      mcpUrl: body.mcpUrl,
-      mcpTransport: allowedTransport,
-      apiKey: body.apiKey,
-      apiSecret: body.apiSecret,
-      accessToken: body.accessToken,
-      pollIntervalMs: body.pollIntervalMs,
-      activate: body.activate,
-    });
-    return res.json(out);
+    try {
+      const out = appController.updateZerodhaMcpConfig({
+        mcpUrl: cleanMcpUrl,
+        mcpTransport: allowedTransport,
+        apiKey: body.apiKey,
+        apiSecret: body.apiSecret,
+        accessToken: body.accessToken,
+        pollIntervalMs: body.pollIntervalMs,
+        activate: body.activate,
+      });
+      return res.json(out);
+    } catch (err) {
+      const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 400;
+      return res.status(status).json({ ok: false, error: err?.message || 'Invalid Zerodha MCP config' });
+    }
   });
 
   app.post(

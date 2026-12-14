@@ -100,7 +100,7 @@ async function fetchSymbol(broker, sym, fromMs, toMs) {
         await sleep(1500 * (attempt + 1));
       }
     }
-    await sleep(incremental ? 250 : 120);
+    await sleep(broker.provider === 'zerodha_mcp' ? 360 : incremental ? 250 : 120);
   }
   // newest copy of each bar wins (a bar saved mid-session is replaced by the finished one)
   const byTs = new Map();

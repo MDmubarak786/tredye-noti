@@ -1215,6 +1215,7 @@ class ZerodhaMcpClient {
       };
     }
 
+    const ltt = Date.parse(val.last_trade_time || '') || 0;
     const lastTradeDate = istDateStr(val.last_trade_time) || istDateStr(val.timestamp) || '';
 
     return {
@@ -1234,8 +1235,9 @@ class ZerodhaMcpClient {
       book_buy_pct: bookBuyPct,
       imb,
       depth,
+      ltt,
       lastTradeDate,
-      ts: Date.parse(val.last_trade_time || val.timestamp || '') || Date.now(),
+      ts: ltt || Date.parse(val.timestamp || '') || Date.now(),
     };
   }
 
@@ -1454,6 +1456,7 @@ class ZerodhaMcpClient {
           aggr_samples: aggr?.samples,
           aggr_coverage_pct: aggr?.coveragePct,
           imb: q.imb !== null ? q.imb : undefined,
+          ltt: q.ltt || undefined,
           depth: q.depth,
         };
         count++;

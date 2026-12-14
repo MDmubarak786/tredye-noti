@@ -282,6 +282,9 @@
     if (disBtn) disBtn.hidden = !(u.connected || u.hasToken);
   };
 
+  let zerodhaTransportDirty = false;
+  let zerodhaServerTransport = 'auto';
+
   const renderZerodhaStatus = (z, activeProvider) => {
     const badge = document.getElementById('zerodhaStatusBadge');
     const meta = document.getElementById('zerodhaMeta');
@@ -292,8 +295,11 @@
 
     if (providerSel && activeProvider) providerSel.value = activeProvider;
     if (urlInput && z.mcpUrl && document.activeElement !== urlInput) urlInput.value = z.mcpUrl;
+    if (z.mcpTransport) zerodhaServerTransport = z.mcpTransport;
     if (transportSel && z.mcpTransport && document.activeElement !== transportSel) {
       transportSel.value = ['auto', 'http', 'sse'].includes(z.mcpTransport) ? z.mcpTransport : 'auto';
+      transportSel.disabled = z.mcpTransport === 'stdio';
+      zerodhaTransportDirty = false;
     }
 
     if (badge) {
@@ -585,20 +591,39 @@
     });
   }
 
+  const zerodhaTransportEl = document.getElementById('zerodhaMcpTransport');
+  if (zerodhaTransportEl) {
+    zerodhaTransportEl.addEventListener('change', () => {
+      zerodhaTransportDirty = true;
+    });
+  }
+
+  const buildZerodhaConfigPayload = () => {
+    const payload = {
+      mcpUrl: document.getElementById('zerodhaMcpUrl')?.value.trim(),
+    };
+    if (zerodhaTransportDirty && zerodhaServerTransport !== 'stdio' && zerodhaTransportEl) {
+      payload.mcpTransport = zerodhaTransportEl.value;
+    }
+    return payload;
+  };
+
   const zerodhaLoginBtn = document.getElementById('zerodhaLoginBtn');
   if (zerodhaLoginBtn) {
     zerodhaLoginBtn.addEventListener('click', async () => {
       zerodhaLoginBtn.disabled = true;
       setFormStatus(zerodhaStatusMsg, 'Requesting Kite login URL from Zerodha MCP…');
       try {
-        await fetch('/api/zerodha/config', {
+        const cfgRes = await fetch('/api/zerodha/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mcpUrl: document.getElementById('zerodhaMcpUrl')?.value.trim(),
-            mcpTransport: document.getElementById('zerodhaMcpTransport')?.value,
-          }),
+          body: JSON.stringify(buildZerodhaConfigPayload()),
         });
+        const cfgData = await cfgRes.json().catch(() => ({}));
+        if (!cfgRes.ok || cfgData.ok === false) {
+          setFormStatus(zerodhaStatusMsg, cfgData.error || 'Failed to save Zerodha MCP settings.', 'err');
+          return;
+        }
         const res = await fetch('/api/zerodha/login', { method: 'POST' });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
@@ -637,14 +662,16 @@
       if (zerodhaVerifyBtn) zerodhaVerifyBtn.disabled = true;
       setFormStatus(zerodhaStatusMsg, 'Connecting & verifying Zerodha MCP session…');
       try {
-        await fetch('/api/zerodha/config', {
+        const cfgRes = await fetch('/api/zerodha/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mcpUrl: document.getElementById('zerodhaMcpUrl')?.value.trim(),
-            mcpTransport: document.getElementById('zerodhaMcpTransport')?.value,
-          }),
+          body: JSON.stringify(buildZerodhaConfigPayload()),
         });
+        const cfgData = await cfgRes.json().catch(() => ({}));
+        if (!cfgRes.ok || cfgData.ok === false) {
+          setFormStatus(zerodhaStatusMsg, cfgData.error || 'Failed to save Zerodha MCP settings.', 'err');
+          return;
+        }
         const res = await fetch('/api/zerodha/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

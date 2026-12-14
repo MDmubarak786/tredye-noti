@@ -945,6 +945,70 @@ test('Security: POST /api/zerodha/config blocks mcpCommand/mcpArgs and Host midd
     assert.equal(await sendWithHost('127.0.0.1:9999'), 403);
     assert.equal(await sendWithHost(`localhost:${port}`), 200);
     assert.equal(await sendWithHost(`127.0.0.1:${port}`), 200);
+
+    // Line-break injection in apiKey or mcpUrl is refused (400) and nothing is written to .env
+    const beforeEnv = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    const nlKeyRes = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'abc\nZERODHA_MCP_COMMAND=evil' }),
+    });
+    assert.equal(nlKeyRes.status, 400);
+
+    const nlUrlRes = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mcpUrl: 'https://mcp.kite.trade/mcp\nZERODHA_MCP_COMMAND=evil' }),
+    });
+    assert.equal(nlUrlRes.status, 400);
+    assert.equal(fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '', beforeEnv);
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (svc?.store) svc.store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Security: .env stdio transport is preserved across Login/Verify config updates', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodha-stdio-keep-'));
+  const envPath = path.join(tmpDir, '.env');
+  fs.writeFileSync(
+    envPath,
+    'ZERODHA_MCP_TRANSPORT=stdio\nZERODHA_MCP_COMMAND=npx\nZERODHA_MCP_ARGS=["mcp-remote"]\n'
+  );
+  let server;
+  let svc;
+
+  try {
+    svc = new TredyeFlowService({
+      demo: true,
+      dryRun: true,
+      dbPath: path.join(tmpDir, 'flow.sqlite'),
+      envPath,
+      zerodhaMcp: {
+        mcpTransport: 'stdio',
+        mcpCommand: 'npx',
+        mcpArgs: ['mcp-remote'],
+        tokenFile: path.join(tmpDir, 'zerodha-token.json'),
+        instrumentsFile: path.join(tmpDir, 'zerodha-instruments.json'),
+      },
+    });
+    const created = createDashboardServer(svc);
+    server = created.server;
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // Even if a client sends mcpTransport: 'auto', .env stdio setup must remain intact
+    const res = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mcpUrl: 'https://mcp.kite.trade/mcp', mcpTransport: 'auto' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(svc.zerodhaMcp.mcpTransport, 'stdio');
+    assert.equal(svc.zerodhaMcp.getStatus().mcpTransport, 'stdio');
+    const envTxt = fs.readFileSync(envPath, 'utf8');
+    assert.match(envTxt, /^ZERODHA_MCP_TRANSPORT=stdio$/m);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     if (svc?.store) svc.store.close();
