@@ -94,6 +94,16 @@ function monoText(st) {
 }
 function fmtMin(m) { m = Math.round(m); return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); }
 function obMeta() { return (M && M.D && M.D.meta) || {}; }
+/* Seconds since stock s last traded, now: the server's age at the snapshot plus the time since the
+   page fetched it. Null while NSE is closed or when the feed has no last-trade time for it. */
+function obMktOpen() { const H = window.NSEMarketHours; return !!(H && H.getMarketStatus && H.getMarketStatus(new Date()).open); }
+function obTradeAge(s) {
+  const f = s && s.f; if (!f || typeof f.la !== 'number' || !obMktOpen()) return null;
+  const F = window.OBF_FEED, since = F && F.at ? Math.max(0, (Date.now() - F.at) / 1000) : 0;
+  return f.la + since;
+}
+function obQuiet(s) { const a = obTradeAge(s); return a !== null && a >= (obMeta().quietSec || 120) ? a : null; }
+function obGap(sec) { sec = Math.round(sec); return sec < 60 ? sec + 's' : sec < 3600 ? Math.floor(sec / 60) + 'm' : Math.floor(sec / 3600) + 'h ' + Math.floor(sec % 3600 / 60) + 'm'; }
 function obOpenMin() { const o = obMeta().open || '09:15'; return +o.slice(0, 2) * 60 + +o.slice(3, 5); }
 function obEl() { const e = obMeta().el; return e > 0 ? Math.min(e, NT) : NT; }
 function obClock() { return obMeta().clock || '15:30:00'; }

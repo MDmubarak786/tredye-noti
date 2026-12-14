@@ -7,6 +7,9 @@
     onUpdate: null,
     onStatus: null,
     status: { state: "LIVE", mode: "rest" },
+    // when fresh market data last reached this page (a new tick batch or poll); the header flags a
+    // stalled feed from it, since a dead feed sends nothing to say so
+    dataAt: Date.now(),
     filter: { sector: "ALL", side: "ALL", sort: "MAX_GAINS" }
   };
   var LG = window.OBF_LOGOS = { v: "", m: {} };
@@ -57,11 +60,17 @@
     try {
       var es = new EventSource("/api/events");
       var lastPoll = 0;
+      var lastTickAt = 0;
       var lastReloadAt = 0;
       var staleWhileHidden = false;
       es.addEventListener("state", function (ev) {
         try {
           var st = JSON.parse(ev.data);
+          if (st && st.upstox && st.upstox.lastTickAt && st.upstox.lastTickAt !== lastTickAt) {
+            lastTickAt = st.upstox.lastTickAt;
+            feed.dataAt = Date.now();
+          }
+          if (st && st.lastPollAt && st.lastPollAt !== lastPoll) feed.dataAt = Date.now();
           if (st && st.upstox) {
             feed.status = {
               state: st.upstox.tokenExpired ? "EXPIRED" : st.upstox.wsConnected ? "WS LIVE" : "LIVE",

@@ -633,6 +633,8 @@ function inspectorHTML(s) {
   const two = !!(L && !s.event && s.x);   // the wide chart popup (real candles only): VWAP price and the ratio get cells of their own so every cell fits its half
   const vwRel = (s.l >= s.vwapEnd ? '▲ above' : '▼ below') + ' VWAP' + (two ? '' : ' ' + inr(s.vwapEnd));
   let rows = `<div class="row px"><span class="lp">₹${inr(s.l)}</span><span style="color:rgb(${hi})">${pctStr(s.c)} · ${ptsStr(s.pts)}</span></div>`;
+  const quiet = obQuiet(s);
+  if (quiet !== null) rows += `<div class="row"><span class="k">feed</span><span style="color:var(--amber)">no trade for ${obGap(quiet)} · price is the last trade</span></div>`;
   if (s.surge) rows += `<div class="row"><span class="k">move</span><span style="color:rgb(${SURGE_RGB})">▲ +10% SURGE · still a pick</span></div>`;
   else if (s.event) rows += `<div class="row"><span class="k">move</span><span style="color:var(--amber)">⊘ −10% EVENT</span></div>`;
   rows += `<div class="g2"><div class="row"><span class="k">rank</span><span>p${(s.p * 100).toFixed(1)} · ${rank}</span></div>`;

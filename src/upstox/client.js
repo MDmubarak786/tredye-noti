@@ -979,6 +979,9 @@ class UpstoxClient {
             ticks[sym] = {
               symbol: sym,
               ltp,
+              // exchange last-trade time (ms): a frame can arrive with only book changes, so this, not
+              // the frame's arrival, says how old the price is
+              ltt: Number(ltpc.ltt) || undefined,
               prev: prev || undefined,
               chg_pct: chgPct !== null ? Number(chgPct.toFixed(2)) : undefined,
               open: dayOhlc?.open || undefined,

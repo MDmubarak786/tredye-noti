@@ -266,4 +266,5 @@
 :root[data-theme=light] .ob-toast-close:hover,:root[data-theme=light] .ob-toast-close:focus-visible{background:rgba(15,23,42,.08)}
 
 :root[data-theme=light] .tile.surge .bd{border-color:#0891B2;box-shadow:0 0 8px rgba(8,145,178,.35)}
+:root[data-theme=light] .ticket > .qb{background:#FFF7E6;color:#92400E;border-color:rgba(180,83,9,.6)}
 :root[data-theme=light] .ticket .surge{background:rgba(8,145,178,.12);color:#0E7490;border-color:rgba(8,145,178,.5)}

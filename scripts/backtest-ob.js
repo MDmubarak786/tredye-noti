@@ -4,10 +4,12 @@
 /**
  * Order-block retest backtest on Upstox 3-minute history (the timeframe live detection uses).
  *
- *   node --env-file-if-exists=.env scripts/backtest-ob.js [--days 90] [--symbols A,B] [--offline] [--json out.json]
+ *   node --env-file-if-exists=.env scripts/backtest-ob.js [--days 90] [--symbols A,B] [--offline] [--json out.json] [--trend [out.json]] [--quiet]
  *
  * Candles are cached per symbol in data/backtest-cache/3m/ (git-ignored), so a rerun with
- * --offline needs no network. The universe defaults to the 218 F&O stocks from the running
+ * --offline needs no network; an online rerun only fetches the days after the cache ends.
+ * --trend writes the week-by-week edge of each live order-block rule (src/engine/rule-trend.js)
+ * to data/ob-rule-trend.json, which the /edge page charts. The universe defaults to the 218 F&O stocks from the running
  * dashboard (http://127.0.0.1:4600), else the symbols already cached.
  *
  * Read-only: it fetches market data and prints statistics. It never places or simulates orders
@@ -18,9 +20,11 @@ const fs = require('fs');
 const path = require('path');
 const { UpstoxClient } = require('../src/upstox/client');
 const { backtestDay, summarizeEvents, mean } = require('../src/engine/ob-backtest');
+const { ruleTrend } = require('../src/engine/rule-trend');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE_DIR = path.join(ROOT, 'data', 'backtest-cache', '3m');
+const TREND_FILE = path.join(ROOT, 'data', 'ob-rule-trend.json');
 const IST_MS = 5.5 * 3600 * 1000;
 
 function arg(name, def) {
@@ -31,6 +35,11 @@ function arg(name, def) {
 }
 
 const istDate = ms => new Date(ms + IST_MS).toISOString().slice(0, 10);
+/** The last session that has closed by `ms`: today after 15:35 IST, else yesterday (or earlier: no bars). */
+function closedDay(ms) {
+  const t = new Date(ms + IST_MS);
+  return t.getUTCHours() * 60 + t.getUTCMinutes() >= 15 * 60 + 35 ? istDate(ms) : istDate(ms - 86400000);
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function universe() {
@@ -49,13 +58,17 @@ async function universe() {
 
 async function fetchSymbol(up, sym, fromMs, toMs) {
   const file = path.join(CACHE_DIR, `${sym}.json`);
-  if (fs.existsSync(file)) {
-    const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (cached.from <= istDate(fromMs) && cached.to >= istDate(toMs)) return cached.candles;
-  }
-  if (arg('offline')) return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).candles : null;
+  const cached = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  // `to` is the last session that had CLOSED when the cache was saved, so a mid-session save
+  // never passes for a complete day
+  if (cached && cached.from <= istDate(fromMs) && cached.to >= closedDay(toMs)) return cached.candles;
+  if (arg('offline')) return cached ? cached.candles : null;
   const key = up.getInstrumentKey(sym);
   if (!key) return null;
+  // the cache already covers the start: fetch only from its last day (refetched, as it may have
+  // been saved mid-session) to today, and merge
+  const incremental = Boolean(cached && cached.from <= istDate(fromMs));
+  if (incremental) fromMs = Date.parse(`${cached.to}T00:00:00+05:30`);
   const all = [];
   // minute candles: at most ~1 month per request
   for (let end = toMs; end > fromMs; end -= 28 * 86400000) {
@@ -72,14 +85,15 @@ async function fetchSymbol(up, sym, fromMs, toMs) {
         await sleep(1500 * (attempt + 1));
       }
     }
-    await sleep(120);
+    await sleep(incremental ? 250 : 120);
   }
-  const seen = new Set();
-  const candles = all
-    .filter(c => (seen.has(c.ts) ? false : seen.add(c.ts)))
-    .sort((a, b) => a.ts - b.ts)
-    .map(c => [Math.floor(c.ts / 1000), c.o, c.h, c.l, c.c, c.v]);
-  fs.writeFileSync(file, JSON.stringify({ symbol: sym, from: istDate(fromMs), to: istDate(toMs), candles }));
+  // newest copy of each bar wins (a bar saved mid-session is replaced by the finished one)
+  const byTs = new Map();
+  if (incremental) for (const c of cached.candles) byTs.set(c[0], c);
+  for (const c of all) byTs.set(Math.floor(c.ts / 1000), [Math.floor(c.ts / 1000), c.o, c.h, c.l, c.c, c.v]);
+  const candles = [...byTs.values()].sort((a, b) => a[0] - b[0]);
+  const from = incremental ? cached.from : istDate(fromMs);
+  fs.writeFileSync(file, JSON.stringify({ symbol: sym, from, to: closedDay(toMs), candles }));
   return candles;
 }
 
@@ -149,6 +163,10 @@ async function main() {
   const fromMs = toMs - days * 86400000;
   fs.mkdirSync(CACHE_DIR, { recursive: true });
 
+  // the window's sessions; today's only once it has closed (a part session would cut trades short)
+  const firstDay = istDate(fromMs);
+  const lastDay = closedDay(toMs);
+
   const symbols = await universe();
   const up = new UpstoxClient();
   if (!arg('offline')) {
@@ -172,15 +190,16 @@ async function main() {
         process.stderr.write(`\n${sym}: ${err.message}`);
       }
       done += 1;
-      process.stderr.write(`\r${done}/${symbols.length} symbols`);
+      if (!arg('quiet')) process.stderr.write(`\r${done}/${symbols.length} symbols`);
       if (!candles) continue;
       for (const [date, bars] of splitDays(candles)) {
+        if (date < firstDay || date > lastDay) continue;
         sessions += 1;
         events.push(...backtestDay(bars, { symbol: sym, date, rng }));
       }
     }
   };
-  await Promise.all(Array.from({ length: arg('offline') ? 1 : 3 }, work));
+  await Promise.all(Array.from({ length: arg('offline') ? 1 : 2 }, work));
   process.stderr.write('\n');
 
   const dates = [...new Set(events.map(e => e.date))].sort();
@@ -207,6 +226,20 @@ async function main() {
   table('Time of retest IST (1st touch)', t1, e => bucket(e.minuteOfDay, [600, 690, 810, 870], m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`), halves);
   table('Price vs session VWAP at retest (1st touch)', t1, e => (e.withVwap === null ? 'n/a' : e.withVwap ? 'with VWAP' : 'against VWAP'), halves);
   table('Day move in trade direction % (1st touch)', t1, e => bucket(e.dayMovePct, [-1, 0, 1, 2]), halves);
+
+  const trendOut = arg('trend');
+  if (trendOut) {
+    const file = typeof trendOut === 'string' ? trendOut : TREND_FILE;
+    const trend = ruleTrend(events, { costPct: COST });
+    const doc = { generatedAt: Date.now(), symbols: symbols.length, sessions, from: dates[0], to: dates[dates.length - 1], ...trend };
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(doc));
+    fs.renameSync(`${file}.tmp`, file);
+    console.log(`\nrule trend (${trend.weeks.length} weeks, ${trend.trades} live-setup trades) written to ${file}`);
+    for (const r of trend.rules) {
+      const g = x => (x.gap === null ? '   —' : `${f2(x.gap)}R ±${x.se.toFixed(2)}`);
+      console.log(`  ${r.label.padEnd(36)} ${r.verdict.padEnd(8)} gap all ${g(r.all)}  last ${trend.recentWeeks}w ${g(r.recent)}`);
+    }
+  }
 
   const out = arg('json');
   if (typeof out === 'string') {

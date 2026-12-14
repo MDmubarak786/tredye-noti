@@ -226,6 +226,9 @@ canvas.cv{position:absolute;display:block;pointer-events:none}
 @keyframes specs{0%{transform:translateX(0) skewX(-18deg)}14%,100%{transform:translateX(780px) skewX(-18deg)}}
 .ticket .acc{position:absolute;left:0;top:10px;bottom:10px;width:2px;background:rgb(var(--sc));box-shadow:0 0 10px rgba(var(--sc),.9),0 0 3px rgba(var(--sc),1);border-radius:1px;opacity:.75;transition:opacity .3s}
 .ticket .acc.pulse{animation:accp .9s ease-in-out}
+/* no trade for 2+ minutes while NSE is open: the tile's price is its last trade */
+/* a tab on the tile's top border, so it covers none of the tile's numbers */
+.ticket > .qb{position:absolute;top:0;left:50%;transform:translate(-50%,-50%);z-index:4;pointer-events:auto;font-family:var(--f-ui);font-weight:700;font-size:9.5px;line-height:1;letter-spacing:.08em;padding:3px 7px;border-radius:3px;background:#2A1E08;color:#FFC66B;border:1px dashed rgba(255,176,32,.7);white-space:nowrap}
 @keyframes accp{0%,100%{opacity:.5}50%{opacity:1}}
 .ticket .rail{position:absolute;left:3px;top:6px}
 .ticket .railsep{position:absolute;left:24px;top:10px;bottom:10px;width:1px;background:linear-gradient(180deg,transparent,rgba(var(--sc),.25),transparent)}

@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
 const { loadDotEnv, saveDotEnvKeyValues } = require('../config/env');
 const { loadDefaultConfig } = require('../config/defaults');
 const { getMarketStatus } = require('../market/hours');
@@ -10,9 +11,10 @@ const { UpstoxClient, normalizeBearerToken, decodeJwtClaims } = require('../upst
 const { scoreAndRankUniverse, trailingRangePct } = require('../engine/flow');
 const { locateActionableOB } = require('../engine/orderblocks');
 const { compactIntradayPath } = require('../engine/intraday-path');
-const { LivePathTracker, sessionDay, sessionLive, istDay } = require('../engine/live-path');
+const { LivePathTracker, sessionDay, sessionLive, sessionCloseMs, istDay } = require('../engine/live-path');
 const { tapeFlowStats } = require('../engine/tape-flow');
 const { dailyOiSeries, stockOi } = require('../engine/oi-buildup');
+const { QUIET_SEC, tradeAgeSec } = require('../engine/feed-health');
 const {
   buildOrderBlockRealData,
   getDirectionalFlowMetrics,
@@ -80,6 +82,10 @@ class TredyeFlowService {
     this.loadLivePaths();
     // prior-session OI per futures contract (Upstox daily candles), fetched once per session
     this.futOiDir = path.join(path.dirname(this.livePathsDir), 'futures-oi');
+    // week-by-week edge of each order-block rule (scripts/backtest-ob.js --trend), for /edge
+    this.ruleTrendFile = path.join(path.dirname(this.livePathsDir), 'ob-rule-trend.json');
+    this.ruleTrendRunAt = 0;
+    this.ruleTrendRunning = false;
     this.futOi = { day: null, byKey: {}, at: {} };
     this.seedingFutOi = false;
     this.loadFuturesOi();
@@ -302,6 +308,7 @@ class TredyeFlowService {
       futPrevOi: stock.fut_prev_oi ?? null,
       futOiKind: stock.fut_oi_kind || null,
       oiSrc: stock.oi_src || null,
+      lastTradeAt: stock.ltt || null,
       imb: flow.imb,
       rupeeFlowCr: Number(flow.rupeeFlowCr.toFixed(2)),
       side: flow.side,
@@ -423,6 +430,7 @@ class TredyeFlowService {
     }
 
 
+    const marketOpenNow = Boolean(getMarketStatus(new Date()).open);
     const formatStock = (c, idx, total, isBull) => {
       const ltp = Number(c.ltp || 100);
       let chg = Number(c.chgPct || 0);
@@ -486,6 +494,8 @@ class TredyeFlowService {
         oiK: c.futOiKind || null,
         imb: num(c.imb),
         cvd: num(c.cvd),
+        // seconds since the stock last traded (null while closed): the page flags a quiet stock
+        la: tradeAgeSec(c.lastTradeAt, Date.now(), marketOpenNow),
       };
 
       if (isTop && candleMap.has(c.symbol)) {
@@ -529,6 +539,8 @@ class TredyeFlowService {
     return {
       meta: {
         generated_at_ist: new Date().toISOString(),
+        // a stock with no trade for this long gets a "no trade" badge
+        quietSec: QUIET_SEC,
         universe: {
           total_stocks: stocksOut.length,
           priced: stocksOut.length,
@@ -892,6 +904,7 @@ class TredyeFlowService {
     const intervalMs = Math.max(15, Number(this.config.pollIntervalSec || 60)) * 1000;
     this.state.nextPollAt = Date.now() + intervalMs;
     this.pollTimer = setInterval(async () => {
+      this.maybeRefreshRuleTrend();
       const mkt = getMarketStatus();
       const pollAlways =
         this.config.pollAlways !== false ||
@@ -937,6 +950,7 @@ class TredyeFlowService {
         s.depth = { ...(s.depth || {}), tbq: q.tbq, tsq: q.tsq };
       }
       if (q.volume > 0) s.volume = q.volume;
+      if (q.ltt > 0) s.ltt = Math.max(Number(s.ltt) || 0, q.ltt);
       if (q.lastTradeDate) s.quoteDate = q.lastTradeDate;
       updated++;
     }
@@ -969,6 +983,40 @@ class TredyeFlowService {
       }
     }
     return changed;
+  }
+
+  getObRuleTrend() {
+    try {
+      return JSON.parse(fs.readFileSync(this.ruleTrendFile, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Once a session has closed and Upstox has its candles (20 minutes after 15:30), re-run the
+   * order-block backtest so /edge charts every rule up to that session. It runs as a child process:
+   * the replay is ~10 s of CPU that would otherwise stall the live feed. It only fetches the days
+   * missing from data/backtest-cache, and retries at most every 2 hours.
+   */
+  maybeRefreshRuleTrend(now = Date.now()) {
+    if (this.ruleTrendRunning || this.dryRun || this.demoMode || !this.upstox?.isConnected?.()) return false;
+    if (sessionLive(now)) return false;
+    const day = sessionDay(now);
+    if (now < sessionCloseMs(day) + 20 * 60000) return false;
+    const cur = this.getObRuleTrend();
+    if (cur && cur.to >= day) return false;
+    if (now - this.ruleTrendRunAt < 2 * 3600 * 1000) return false;
+    this.ruleTrendRunAt = now;
+    this.ruleTrendRunning = true;
+    const root = path.join(__dirname, '..', '..');
+    const args = ['--env-file-if-exists=.env', 'scripts/backtest-ob.js', '--days', '90', '--trend', this.ruleTrendFile, '--quiet'];
+    execFile(process.execPath, args, { cwd: root, timeout: 15 * 60000, maxBuffer: 16 << 20 }, err => {
+      this.ruleTrendRunning = false;
+      if (err) console.warn(`[rule-trend] refresh failed: ${String(err.message).split('\n')[0]}`);
+      else console.log(`[rule-trend] refreshed through ${this.getObRuleTrend()?.to || '?'}`);
+    });
+    return true;
   }
 
   getEdgeReport({ days = 30, includeDemo = false } = {}) {

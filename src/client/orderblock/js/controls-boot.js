@@ -419,10 +419,19 @@ function obControlsMount() {
         const hrs = String(now.getHours()).padStart(2, '0');
         const min = String(now.getMinutes()).padStart(2, '0');
         const sec = String(now.getSeconds()).padStart(2, '0');
-        const st = (window.OBF_FEED && window.OBF_FEED.status) || {};
-        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : (st.state || "LIVE");
+        const F = window.OBF_FEED || {}, st = F.status || {};
+        // a feed that dies sends nothing: while NSE is open, no new data for 30 s on the live
+        // socket (150 s when polling) turns the clock into a stall warning
+        const gapS = (Date.now() - (F.dataAt || Date.now())) / 1000;
+        const stalled = !st.tokenExpired && obMktOpen() && gapS > (st.mode === "ws" ? 30 : 150);
+        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : stalled ? `STALLED ${obGap(gapS)}` : (st.state || "LIVE");
         const nextClk = `${prefix} ${hrs}:${min}:${sec}`;
         if (clockEl.textContent !== nextClk) clockEl.textContent = nextClk;
+        const box = clockEl.parentElement;
+        if (box && box.classList.contains("is-stalled") !== stalled) {
+          box.classList.toggle("is-stalled", stalled);
+          box.title = stalled ? `No market data for ${obGap(gapS)} while NSE is open: prices on the page are not updating` : "";
+        }
       }
       if (mktWrap && window.NSEMarketHours && typeof window.NSEMarketHours.getMarketStatus === "function") {
         const ms = window.NSEMarketHours.getMarketStatus(now);
@@ -447,6 +456,27 @@ function obControlsMount() {
     });
   }
 }
+
+/* "no trade" badge on each tile whose stock has not traded for quietSec (2 min) while NSE is open */
+function obQuietBadge(d, s) {
+  const q = obQuiet(s);
+  let b = d.querySelector(":scope > .qb");
+  if (q === null) { if (b) b.remove(); return; }
+  if (!b) {
+    b = el("div", "qb", d);
+    // the desktop stage is drawn scaled: keep the label at least 9.5 px on screen
+    const k = d.offsetWidth ? d.getBoundingClientRect().width / d.offsetWidth : 1;
+    if (k > 0 && k < 1) b.style.fontSize = (9.5 / k).toFixed(2) + "px";
+  }
+  const txt = `NO TRADE ${obGap(q)}`;
+  if (b.textContent !== txt) { b.textContent = txt; b.title = `${s.s} has not traded for ${obGap(q)}: the price shown is its last trade`; }
+}
+function obQuietSweep() {
+  if (!M || !M.bySym) return;
+  document.querySelectorAll(".ticket[data-k]").forEach(d => obQuietBadge(d, M.bySym[d.dataset.k]));
+}
+// one timer for the page (desktop and phone; obControlsMount runs on every render)
+setInterval(() => { if (!document.hidden) obQuietSweep(); }, 1000);
 
 function obControlsPlace() {
   obControlsMount();

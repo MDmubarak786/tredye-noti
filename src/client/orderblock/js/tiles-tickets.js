@@ -963,6 +963,7 @@ function buildTicket(M, TK, parent, mode) {
   const { cv: rc, ctx: rx } = localCanvas(d, 20, h, kk, 'rail'); css(rc, { position: 'absolute', left: 3, top: 0 });
   drawRail(rx, s, 20, h, chart.g, chartY, chartY + chartH);
   el('div', 'railsep', d);
+  obQuietBadge(d, s);   // drawn with the tile, so a rebuild never drops it for a beat
   return d;
 }
 function fitTicket(TK) {

@@ -246,6 +246,13 @@ function createDashboardServer(appController) {
     );
   });
 
+  // Week-by-week edge of each order-block rule, from the backtest (refreshed after each session)
+  app.get('/api/edge/ob-rules', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const t = appController.getObRuleTrend?.();
+    res.json(t ? { ok: true, ...t } : { ok: false, error: 'No rule trend yet: run npm run backtest:trend' });
+  });
+
   app.get(['/edge', '/app/edge'], (_req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'edge.html'));
   });

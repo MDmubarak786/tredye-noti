@@ -232,6 +232,16 @@ body.stacked .ob-top-bar { display: none; }
   white-space: nowrap;
   flex: none;
 }
+.ob-live-status.is-stalled {
+  background: rgba(255, 176, 32, 0.12);
+  border-color: rgba(255, 176, 32, 0.55);
+  color: #FFC66B;
+}
+.ob-live-status.is-stalled .ob-live-dot {
+  color: #FFB020;
+  text-shadow: none;
+  animation: none;
+}
 .ob-live-dot {
   color: #19E58C;
   font-size: 10px;
@@ -845,6 +855,14 @@ body.rail-expanded .ob-side-rail .rail-theme-pill {
   background: rgba(14, 159, 99, 0.11);
   border-color: rgba(14, 159, 99, 0.38);
   color: #065F46;
+}
+:root[data-theme=light] .ob-live-status.is-stalled {
+  background: rgba(180, 83, 9, 0.1);
+  border-color: rgba(180, 83, 9, 0.5);
+  color: #92400E;
+}
+:root[data-theme=light] .ob-live-status.is-stalled .ob-live-dot {
+  color: #B45309;
 }
 :root[data-theme=light] .ob-market-pill {
   background: #F1F5F9;
