@@ -157,7 +157,7 @@ class ZerodhaMcpClient {
     this.loginUrl = '';
     this.issuedAt = 0;
 
-    this.pollIntervalMs = Math.max(1000, Number(options.pollIntervalMs || process.env.ZERODHA_MCP_POLL_MS || 5000));
+    this.pollIntervalMs = Math.max(3000, Number(options.pollIntervalMs || process.env.ZERODHA_MCP_POLL_MS || 5000));
     this.useMcpInstrumentsOnly = Boolean(
       options.useMcpInstrumentsOnly !== undefined
         ? options.useMcpInstrumentsOnly
@@ -299,8 +299,6 @@ class ZerodhaMcpClient {
   updateConfig({
     mcpUrl,
     mcpTransport,
-    mcpCommand,
-    mcpArgs,
     apiKey,
     apiSecret,
     accessToken,
@@ -317,21 +315,14 @@ class ZerodhaMcpClient {
     }
     if (mcpTransport !== undefined && String(mcpTransport).trim()) {
       const next = String(mcpTransport).trim().toLowerCase();
-      if (next !== this.mcpTransport) transportChanged = true;
-      this.mcpTransport = next;
-    }
-    if (mcpCommand !== undefined) {
-      const next = String(mcpCommand).trim();
-      if (next !== this.mcpCommand) transportChanged = true;
-      this.mcpCommand = next;
-    }
-    if (mcpArgs !== undefined) {
-      this.mcpArgs = parseArgsEnv(mcpArgs);
-      transportChanged = true;
+      if (['auto', 'http', 'sse'].includes(next) && next !== this.mcpTransport) {
+        transportChanged = true;
+        this.mcpTransport = next;
+      }
     }
     if (apiKey !== undefined) this.apiKey = String(apiKey).trim();
     if (apiSecret !== undefined && apiSecret !== '') this.apiSecret = String(apiSecret).trim();
-    if (pollIntervalMs !== undefined && Number(pollIntervalMs) >= 1000) {
+    if (pollIntervalMs !== undefined && Number(pollIntervalMs) >= 3000) {
       this.pollIntervalMs = Number(pollIntervalMs);
     }
 
@@ -1176,6 +1167,10 @@ class ZerodhaMcpClient {
     const merged = {};
     const chunkSize = 400;
     for (let i = 0; i < keys.length; i += chunkSize) {
+      if (i > 0) {
+        // Kite Quote API limit is 1 req/sec; space multi-batch quote fetches safely under it
+        await new Promise(r => setTimeout(r, 1100));
+      }
       const batch = keys.slice(i, i + chunkSize);
       const res = useGrouped
         ? await this._callTool(['market'], { mode: 'quote', instruments: batch })
@@ -1364,7 +1359,7 @@ class ZerodhaMcpClient {
     return work;
   }
 
-  async fetchOneDayCandlesBatch(symbols = [], interval = 5, { concurrency = 2, ttlMs = 45000, delayMs = 80 } = {}) {
+  async fetchOneDayCandlesBatch(symbols = [], interval = 5, { concurrency = 1, ttlMs = 45000, delayMs = 360 } = {}) {
     const out = new Map();
     if (!this.isConnected() || !Array.isArray(symbols) || symbols.length === 0) return out;
     await this.ensureInstruments();

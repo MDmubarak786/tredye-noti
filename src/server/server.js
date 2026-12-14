@@ -24,6 +24,21 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function isAllowedLocalHost(hostHeader, boundPort) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (boundPort) {
+    if (raw === `localhost:${boundPort}` || raw === `127.0.0.1:${boundPort}` || raw === `[::1]:${boundPort}`) {
+      return true;
+    }
+    if (Number(boundPort) === 80 && (raw === 'localhost' || raw === '127.0.0.1' || raw === '[::1]')) {
+      return true;
+    }
+    return false;
+  }
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(raw);
+}
+
 function createDashboardServer(appController) {
   const sseClients = new Set();
 
@@ -41,6 +56,17 @@ function createDashboardServer(appController) {
   const app = express();
   app.disable('x-powered-by');
   app.set('etag', 'strong');
+
+  const server = http.createServer(app);
+
+  // Reject DNS-rebinding requests whose Host header is not localhost:<port> or 127.0.0.1:<port>
+  app.use((req, res, next) => {
+    const boundPort = server.address()?.port;
+    if (!isAllowedLocalHost(req.headers.host, boundPort)) {
+      return res.status(403).json({ error: 'Forbidden: invalid Host header' });
+    }
+    return next();
+  });
 
   // Gzip / Deflate compression for all HTML, CSS, JS, fonts, and API JSON (skip SSE stream)
   app.use(
@@ -219,8 +245,38 @@ function createDashboardServer(appController) {
   });
 
   app.post('/api/zerodha/config', (req, res) => {
-    const out = appController.updateZerodhaMcpConfig(req.body || {});
-    res.json(out);
+    const body = req.body || {};
+    if ('mcpCommand' in body || 'mcpArgs' in body) {
+      return res.status(400).json({
+        ok: false,
+        error: 'mcpCommand and mcpArgs can only be configured via environment variables (.env)',
+      });
+    }
+    if (body.mcpUrl !== undefined && String(body.mcpUrl).trim()) {
+      try {
+        const parsed = new URL(String(body.mcpUrl).trim());
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return res.status(400).json({ ok: false, error: 'mcpUrl must use http: or https:' });
+        }
+      } catch {
+        return res.status(400).json({ ok: false, error: 'Invalid mcpUrl' });
+      }
+    }
+    const allowedTransport =
+      body.mcpTransport !== undefined ? String(body.mcpTransport).trim().toLowerCase() : undefined;
+    if (allowedTransport !== undefined && !['auto', 'http', 'sse'].includes(allowedTransport)) {
+      return res.status(400).json({ ok: false, error: 'mcpTransport must be auto, http, or sse' });
+    }
+    const out = appController.updateZerodhaMcpConfig({
+      mcpUrl: body.mcpUrl,
+      mcpTransport: allowedTransport,
+      apiKey: body.apiKey,
+      apiSecret: body.apiSecret,
+      accessToken: body.accessToken,
+      pollIntervalMs: body.pollIntervalMs,
+      activate: body.activate,
+    });
+    return res.json(out);
   });
 
   app.post(
@@ -387,7 +443,6 @@ function createDashboardServer(appController) {
     res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
   });
 
-  const server = http.createServer(app);
   return { server, broadcast };
 }
 

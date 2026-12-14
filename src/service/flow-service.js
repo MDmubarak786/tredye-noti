@@ -498,7 +498,7 @@ class TredyeFlowService {
     }
     const broker = this.getBrokerClient();
     if (broker?.isConnected() && needFetch.length > 0) {
-      const batchConc = broker.provider === 'zerodha_mcp' ? 2 : 4;
+      const batchConc = broker.provider === 'zerodha_mcp' ? 1 : 4;
       const fetched = await broker.fetchOneDayCandlesBatch(needFetch, 5, { concurrency: batchConc, ttlMs: 45000 });
       for (const [sym, bars] of fetched) candleMap.set(sym, bars);
     }
@@ -1361,8 +1361,6 @@ class TredyeFlowService {
   updateZerodhaMcpConfig({
     mcpUrl,
     mcpTransport,
-    mcpCommand,
-    mcpArgs,
     apiKey,
     apiSecret,
     accessToken,
@@ -1372,17 +1370,16 @@ class TredyeFlowService {
     const envUpdates = {};
     if (mcpUrl !== undefined && String(mcpUrl).trim()) envUpdates.ZERODHA_MCP_URL = String(mcpUrl).trim();
     if (mcpTransport !== undefined && String(mcpTransport).trim()) {
-      envUpdates.ZERODHA_MCP_TRANSPORT = String(mcpTransport).trim().toLowerCase();
-    }
-    if (mcpCommand !== undefined) envUpdates.ZERODHA_MCP_COMMAND = String(mcpCommand).trim();
-    if (mcpArgs !== undefined) {
-      envUpdates.ZERODHA_MCP_ARGS = Array.isArray(mcpArgs) ? JSON.stringify(mcpArgs) : String(mcpArgs).trim();
+      const nextTransport = String(mcpTransport).trim().toLowerCase();
+      if (['auto', 'http', 'sse'].includes(nextTransport)) {
+        envUpdates.ZERODHA_MCP_TRANSPORT = nextTransport;
+      }
     }
     if (apiKey !== undefined) envUpdates.ZERODHA_API_KEY = String(apiKey).trim();
     if (apiSecret !== undefined && apiSecret !== '') envUpdates.ZERODHA_API_SECRET = String(apiSecret).trim();
     const cleanToken = accessToken !== undefined ? normalizeBearerToken(accessToken) : '';
     if (cleanToken) envUpdates.ZERODHA_ACCESS_TOKEN = cleanToken;
-    if (pollIntervalMs !== undefined && Number(pollIntervalMs) >= 1000) {
+    if (pollIntervalMs !== undefined && Number(pollIntervalMs) >= 3000) {
       envUpdates.ZERODHA_MCP_POLL_MS = String(Number(pollIntervalMs));
     }
 
@@ -1390,8 +1387,6 @@ class TredyeFlowService {
     this.zerodhaMcp.updateConfig({
       mcpUrl,
       mcpTransport,
-      mcpCommand,
-      mcpArgs,
       apiKey,
       apiSecret,
       accessToken: cleanToken || undefined,

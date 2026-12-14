@@ -293,7 +293,7 @@
     if (providerSel && activeProvider) providerSel.value = activeProvider;
     if (urlInput && z.mcpUrl && document.activeElement !== urlInput) urlInput.value = z.mcpUrl;
     if (transportSel && z.mcpTransport && document.activeElement !== transportSel) {
-      transportSel.value = z.mcpTransport;
+      transportSel.value = ['auto', 'http', 'sse'].includes(z.mcpTransport) ? z.mcpTransport : 'auto';
     }
 
     if (badge) {

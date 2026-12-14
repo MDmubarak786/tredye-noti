@@ -866,3 +866,88 @@ test('ZerodhaMcpClient supports grouped mcp.kite.trade tools (market, portfolio)
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Security: POST /api/zerodha/config blocks mcpCommand/mcpArgs and Host middleware blocks DNS rebinding', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodha-sec-'));
+  const envPath = path.join(tmpDir, '.env');
+  let server;
+  let svc;
+
+  try {
+    svc = new TredyeFlowService({
+      demo: true,
+      dryRun: true,
+      dbPath: path.join(tmpDir, 'flow.sqlite'),
+      envPath,
+      zerodhaMcp: {
+        mcpUrl: 'https://mcp.kite.trade/mcp',
+        tokenFile: path.join(tmpDir, 'zerodha-token.json'),
+        instrumentsFile: path.join(tmpDir, 'zerodha-instruments.json'),
+      },
+    });
+    const created = createDashboardServer(svc);
+    server = created.server;
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Reject mcpCommand / mcpArgs / stdio via API
+    const cmdRes = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mcpCommand: '/bin/sh', mcpArgs: ['-c', 'id'] }),
+    });
+    assert.equal(cmdRes.status, 400);
+
+    const stdioRes = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mcpTransport: 'stdio' }),
+    });
+    assert.equal(stdioRes.status, 400);
+
+    const badUrlRes = await fetch(`${base}/api/zerodha/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mcpUrl: 'file:///etc/passwd' }),
+    });
+    assert.equal(badUrlRes.status, 400);
+
+    // Programmatic updateConfig / updateZerodhaMcpConfig also ignore mcpCommand / mcpArgs
+    svc.updateZerodhaMcpConfig({ mcpCommand: '/bin/sh', mcpArgs: ['-c', 'id'], mcpUrl: 'https://mcp.kite.trade/mcp' });
+    assert.equal(svc.zerodhaMcp.mcpCommand, '');
+    assert.deepEqual(svc.zerodhaMcp.mcpArgs, []);
+    const envTxt = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    assert.equal(envTxt.includes('ZERODHA_MCP_COMMAND'), false);
+    assert.equal(envTxt.includes('ZERODHA_MCP_ARGS'), false);
+
+    // Host-header DNS rebinding check (raw http.request so Host header can be spoofed)
+    const sendWithHost = hostHeader =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/zerodha/status',
+            method: 'GET',
+            headers: hostHeader ? { Host: hostHeader } : {},
+          },
+          res => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    assert.equal(await sendWithHost(`evil.example:${port}`), 403);
+    assert.equal(await sendWithHost('127.0.0.1:9999'), 403);
+    assert.equal(await sendWithHost(`localhost:${port}`), 200);
+    assert.equal(await sendWithHost(`127.0.0.1:${port}`), 200);
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (svc?.store) svc.store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

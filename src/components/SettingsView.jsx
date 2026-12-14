@@ -240,7 +240,6 @@ export default function SettingsView() {
                     <option value="auto">Auto</option>
                     <option value="http">Streamable HTTP</option>
                     <option value="sse">HTTP + SSE</option>
-                    <option value="stdio">Local stdio command</option>
                   </select>
                 </div>
               </div>
