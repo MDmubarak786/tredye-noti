@@ -4,7 +4,7 @@ try { OB_FX_PAUSED = localStorage.getItem('ob_fx_paused') === '1'; } catch (e) {
 const FX_IDLE_MS = 45000;
 const FX = {
   cv: null, ctx: null, paths: [], parts: [], flashes: [], sprites: {}, flashSprites: {}, sweepStrip: null, weightedTiles: [],
-  running: false, last: 0, lastDraw: 0, frameAvg: 16, ambient: false, userPaused: OB_FX_PAUSED,
+  running: false, last: 0, lastDraw: 0, workAvg: 0, ambient: false, userPaused: OB_FX_PAUSED,
   winBlurred: false, idleSleeping: false, lastInputAt: 0, fxScale: 1,
   dirty: false, hover: null, pinned: null, showT0: 0, show: false,
   moveRaf: 0, pendingMove: null, lastMoveTarget: null, lastMoveMs: 0,
@@ -113,7 +113,18 @@ function buildFx() {
   FX.spine = polyPath(spinePts(G).pts.map(p => [p[0], p[1]]));
   const cap = S.stacked ? 40 : 96;
   FX.parts = []; const r = mulberry32(7);
-  FX.paths.forEach((pa, i) => { for (let k = 0; k < pa.n; k++) FX.parts.push({ pi: i, d: r() * pa.p.L, a: 0.5 + 0.5 * r() }); });
+  // Alternate bullish and bearish particles. M.selected lists every bull before any bear, so
+  // cutting a bulls-first list to the cap (or halving it on a slow device) left the bearish side
+  // with no moving dots; cut from an alternating list, both sides keep the same share.
+  const bySide = { 1: [], '-1': [] };
+  FX.paths.forEach((pa, i) => {
+    const list = bySide[pa.side > 0 ? 1 : -1];
+    for (let k = 0; k < pa.n; k++) list.push({ pi: i, d: r() * pa.p.L, a: 0.5 + 0.5 * r() });
+  });
+  for (let i = 0; i < Math.max(bySide[1].length, bySide[-1].length); i++) {
+    if (i < bySide[1].length) FX.parts.push(bySide[1][i]);
+    if (i < bySide[-1].length) FX.parts.push(bySide[-1][i]);
+  }
   if (FX.parts.length > cap) FX.parts.length = cap;
   FX.nodeD = { nNow: 524, nGate: 624, nLens: FX.spine.cum[FX.spine.pts.findIndex(p => p[0] >= 810 && Math.abs(p[1] - G.yS) < .5)] || 760, nReactor: FX.spine.L };
   FX.weightedTiles = [];
@@ -198,11 +209,11 @@ function fxLoop(now) {
   const minInterval = (fastBusy || FX.dirty) ? 16 : h ? 33 : 50;
   if (!fastBusy && !FX.dirty && FX.lastDraw && now - FX.lastDraw < minInterval) return;
   const dt = Math.min(64, now - (FX.last || now)); FX.last = now; FX.lastDraw = now;
-  FX.frameAvg = FX.frameAvg * 0.95 + dt * 0.05;
   if (FX.show) showUpdate(now);
   const ctx = FX.ctx; if (!ctx) { FX.running = keepLoop; return; }
   ctx.clearRect(0, 0, (G && G.W) || 1920, G.Hd);
   if (ambientOn) {
+    const workT0 = performance.now();
     if (obState() === 'LIVE') { if (now - SHIM_LAST > 1800) { SHIM_LAST = now; shimmerStep(now); } shimmerUpdate(now); }
     drawParticles(ctx, dt, now);
     drawComet(ctx, now);
@@ -213,6 +224,10 @@ function fxLoop(now) {
         obPulseRenderFrame(PULSE, now);
       }
     }
+    // A slow device is one where drawing the ambient layer itself is costly. The gap between
+    // frames (dt) can't tell: the ambient loop draws only every 50 ms on purpose, which made
+    // every machine look slow and halved the particles down to 36 or fewer.
+    FX.workAvg = FX.workAvg * 0.95 + (performance.now() - workT0) * 0.05;
   }
   drawFlashes(ctx, now);
   drawBrush(ctx, now);
@@ -220,7 +235,8 @@ function fxLoop(now) {
   if (!keepLoop) FX.running = false;
 }
 function drawParticles(ctx, dt, now) {
-  if (FX.frameAvg > 18 && FX.parts.length > 36) FX.parts.length = Math.floor(FX.parts.length / 2);
+  // a slow device: half the particles (the list alternates sides, so both keep their share)
+  if (FX.workAvg > 8 && FX.parts.length > 36) FX.parts.length = Math.floor(FX.parts.length / 2);
   ctx.save(); ctx.globalCompositeOperation = 'lighter';
   FX.parts.forEach(pt => {
     const pa = FX.paths[pt.pi]; pt.d += pa.v * dt / 1000;
