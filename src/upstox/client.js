@@ -10,6 +10,9 @@ const { AggressorTracker } = require('../engine/aggressor');
 const { socketSilent, silentLimitMs, activeCount } = require('../engine/feed-health');
 const { getMarketStatus } = require('../market/hours');
 
+// wait before retrying after the 1st, 2nd, 3rd, 4th and later refused live-feed handshakes
+const WS_REFUSED_BACKOFF_MS = [60, 120, 300, 600, 900].map(s => s * 1000);
+
 const UPSTOX_API_BASE = 'https://api.upstox.com';
 const INSTRUMENTS_NSE_URL = 'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz';
 const PROTO_PATH = path.join(__dirname, 'MarketDataFeedV3.proto');
@@ -293,6 +296,9 @@ class UpstoxClient {
       // why the live feed is down, and since when (null once it opens or is stopped on purpose)
       wsError: this.wsError || null,
       wsErrorSince: this.wsErrorSince || null,
+      // refused handshakes in a row, and when the next attempt is due (null while open/opening)
+      wsRefusals: this.wsRefusals || 0,
+      wsRetryAt: this.wsRetryAt || null,
       instrumentsMapped: this.instrumentBySymbol.size,
       futuresMapped: this.futuresBySymbol.size,
       futuresLive: this.futureTicks.size,
@@ -895,33 +901,77 @@ class UpstoxClient {
         futKeys.push(f.key);
       }
     }
-    this.wsWantedKeys = [...keys.slice(0, 500), ...futKeys].slice(0, 1500);
+    const wanted = [...keys.slice(0, 500), ...futKeys].slice(0, 1500);
+    const sameKeys = wanted.join(',') === (this.wsWantedKeys || []).join(',');
+    this.wsWantedKeys = wanted;
     this.wsEquityKeys = Math.min(keys.length, 500);
     if (this.wsWantedKeys.length === 0) return false;
+
+    // Every poll calls this while the feed is down. With the same stocks, leave a socket that is
+    // open, being opened, or waiting out a retry delay alone: one reconnect loop, not one per
+    // poll (a second socket that opens holds one of Upstox's 2 connections per user).
+    const handshaking = this.ws?.readyState === WebSocket.CONNECTING;
+    if (sameKeys && (this.wsConnected || this.wsConnecting || handshaking || this.wsReconnectTimer)) return true;
 
     this.stopWebSocket(false);
     await this.connectWebSocketInternal();
     return true;
   }
 
+  /**
+   * Open the feed, one attempt at a time. A caller that arrives while an attempt is in flight
+   * waits for it and uses its socket, instead of opening a second one that would replace the
+   * first without closing it.
+   */
   async connectWebSocketInternal() {
+    while (this.wsConnecting) {
+      await this.wsConnecting.catch(() => {});
+      if (this.ws) return;
+    }
+    const attempt = this.openFeedSocket();
+    this.wsConnecting = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.wsConnecting === attempt) this.wsConnecting = null;
+    }
+  }
+
+  async openFeedSocket() {
     if (!this.isConnected() || this.wsWantedKeys.length === 0) return;
+    const gen = this.wsGen || 0;
 
     try {
       const FeedResponse = await this.loadProto();
       const authJson = await this.apiRequest('/v3/feed/market-data-feed/authorize');
       const wsUrl = authJson?.data?.authorized_redirect_uri;
       if (!wsUrl) throw new Error('Upstox WebSocket authorize returned no URL');
+      // stopped (disconnect, provider switch, shutdown) while authorizing: open nothing
+      if (gen !== (this.wsGen || 0) || !this.isConnected() || this.wsWantedKeys.length === 0) return;
+
+      // never leave a socket behind: an unclosed one keeps a connection slot until the process exits
+      if (this.ws) {
+        const old = this.ws;
+        this.ws = null;
+        try {
+          old.close();
+        } catch {
+          // ignore
+        }
+      }
 
       const ws = new WebSocket(wsUrl, {
         headers: { Authorization: `Bearer ${this.accessToken}` },
         followRedirects: true,
       });
       this.ws = ws;
+      this.wsRetryAt = null;
 
       ws.on('open', () => {
+        if (this.ws !== ws) return;
         this.wsConnected = true;
         this.wsAttempts = 0;
+        this.wsRefusals = 0;
         this.lastError = null;
         this.wsError = null;
         this.wsErrorSince = null;
@@ -944,6 +994,7 @@ class UpstoxClient {
       });
 
       ws.on('message', data => {
+        if (this.ws !== ws) return; // a replaced socket's last frames would double-count ticks
         try {
           const decoded = FeedResponse.decode(Buffer.from(data));
           const obj = FeedResponse.toObject(decoded, { longs: Number, enums: String });
@@ -1049,25 +1100,48 @@ class UpstoxClient {
 
       ws.on('error', err => {
         this.lastError = err?.message || 'Upstox WebSocket error';
-        if (this.ws === ws) this.noteWsError(this.lastError);
+        if (this.ws !== ws) return;
+        this.noteWsError(this.lastError);
+        if (/Unexpected server response: 4\d\d/.test(this.lastError)) this.wsRefusals = (this.wsRefusals || 0) + 1;
       });
 
       ws.on('close', () => {
+        // a socket replaced by a newer one, or stopped on purpose, says nothing about the feed
+        if (this.ws !== ws) return;
         this.wsConnected = false;
-        if (this.ws === ws && this.isConnected() && this.wsWantedKeys.length > 0) {
-          this.wsAttempts++;
-          const delayMs = Math.min(30000, 2000 * Math.pow(1.6, Math.min(5, this.wsAttempts)));
-          clearTimeout(this.wsReconnectTimer);
-          this.wsReconnectTimer = setTimeout(() => {
-            this.connectWebSocketInternal().catch(() => {});
-          }, delayMs);
-        }
+        this.scheduleWsRetry();
       });
     } catch (err) {
       this.wsConnected = false;
       this.lastError = err.message;
       this.noteWsError(err.message);
+      this.scheduleWsRetry();
     }
+  }
+
+  /**
+   * One retry timer for the feed. A dropped connection is retried within seconds. A refused
+   * handshake is not fixed by knocking every 20 s: Upstox answers 403 when all of the user's
+   * connections are taken (2, or 5 with Upstox Plus, across every app, including sockets a
+   * killed process never closed), so back off and give its side time to free them.
+   */
+  scheduleWsRetry() {
+    if (!this.isConnected() || this.wsWantedKeys.length === 0) return;
+    let delayMs;
+    if (this.wsRefusals > 0) {
+      delayMs = WS_REFUSED_BACKOFF_MS[Math.min(this.wsRefusals, WS_REFUSED_BACKOFF_MS.length) - 1];
+    } else {
+      this.wsAttempts = (this.wsAttempts || 0) + 1;
+      delayMs = Math.min(30000, 2000 * Math.pow(1.6, Math.min(5, this.wsAttempts)));
+    }
+    clearTimeout(this.wsReconnectTimer);
+    this.wsRetryAt = Date.now() + delayMs;
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = null;
+      this.wsRetryAt = null;
+      this.connectWebSocketInternal().catch(() => {});
+    }, delayMs);
+    this.wsReconnectTimer.unref?.();
   }
 
   /**
@@ -1078,6 +1152,13 @@ class UpstoxClient {
     const refused = /Unexpected server response: (\d+)/.exec(String(message || ''));
     if (!this.wsError) this.wsErrorSince = Date.now();
     this.wsError = refused ? `Upstox refused the live feed (HTTP ${refused[1]})` : String(message || 'WebSocket error');
+  }
+
+  /** A new token was saved: close the old socket, forget its retry delay, and connect afresh. */
+  resetFeedForNewToken() {
+    this.wsRefusals = 0;
+    this.wsAttempts = 0;
+    this.stopWebSocket(false);
   }
 
   /** Every 10 s: an open socket with no stock tick for too long in market hours is reconnected. */
@@ -1114,6 +1195,8 @@ class UpstoxClient {
   stopWebSocket(clearWanted = true) {
     clearTimeout(this.wsReconnectTimer);
     this.wsReconnectTimer = null;
+    this.wsRetryAt = null;
+    this.wsGen = (this.wsGen || 0) + 1; // an attempt still authorizing opens nothing
     if (clearWanted) {
       this.wsWantedKeys = [];
       clearInterval(this.wsWatchdog);
@@ -1121,6 +1204,7 @@ class UpstoxClient {
       // stopped on purpose (disconnect, provider switch, shutdown): not a failure
       this.wsError = null;
       this.wsErrorSince = null;
+      this.wsRefusals = 0;
     }
     this.wsConnected = false;
     if (this.ws) {

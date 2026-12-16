@@ -1388,6 +1388,7 @@ class TredyeFlowService {
     }
     this._saveEnv(envUpdates);
     this.upstox.updateConfig({ apiKey, apiSecret, redirectUri, accessToken: cleanToken || undefined });
+    if (cleanToken) this.upstox.resetFeedForNewToken();
 
     if (this.upstox.isConnected() && !this.dryRun) {
       this.ensureUpstoxWebSocket().catch(() => {});
@@ -1428,6 +1429,8 @@ class TredyeFlowService {
       extendedToken: '',
       tokenSource,
     });
+    // a new token connects the live feed at once, not after a retry delay left by the old one
+    this.upstox.resetFeedForNewToken();
 
     if (this.upstox.isConnected() && !this.dryRun) {
       this.ensureUpstoxWebSocket().catch(() => {});
@@ -1443,6 +1446,7 @@ class TredyeFlowService {
       UPSTOX_ACCESS_TOKEN: this.upstox.accessToken,
       UPSTOX_EXTENDED_TOKEN: this.upstox.extendedToken || '',
     });
+    this.upstox.resetFeedForNewToken();
     if (!this.dryRun) {
       await this.runPollCycle({ manual: true });
       this.ensureUpstoxWebSocket().catch(() => {});

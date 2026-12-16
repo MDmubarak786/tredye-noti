@@ -283,14 +283,19 @@ const upstoxState = upstox => ({
 });
 
 test('Settings shows a live feed that Upstox is refusing, and recovers on the next refresh', async () => {
-  let upstox = { wsConnected: false, wsError: 'Upstox refused the live feed (HTTP 403)', wsErrorSince: Date.parse('2026-12-16T15:28:27+05:30') };
+  let upstox = {
+    wsConnected: false,
+    wsError: 'Upstox refused the live feed (HTTP 403)',
+    wsErrorSince: Date.parse('2026-12-16T15:28:27+05:30'),
+    wsRetryAt: Date.parse('2026-12-16T15:43:27+05:30'),
+  };
   const page = runSettingsPage(() => upstoxState(upstox));
   await page.settle();
   const badge = page.node('upstoxStatusBadge');
   const meta = page.node('upstoxTokenMeta');
   assert.strictEqual(badge.textContent, 'Connected · 1-Year Analytics Token · Live feed down');
   assert.strictEqual(badge.className, 'status-pill warn');
-  assert.match(meta.textContent, /Live feed down: Upstox refused the live feed \(HTTP 403\) since 16 Dec 2026, 03:28 pm IST\. Prices still update/);
+  assert.match(meta.textContent, /Live feed down: Upstox refused the live feed \(HTTP 403\) since 16 Dec 2026, 03:28 pm IST\. Upstox refuses it while all of your account’s feed connections \(2, or 5 with Upstox Plus, across every app and script\) are in use\. Prices still update on every poll; next try at 03:43 pm IST\.$/);
   assert.strictEqual(meta.className, 'help-text is-err');
   // Zerodha never set up: neutral, not an amber "Configured" (the hosted URL is only a default)
   assert.strictEqual(page.node('zerodhaStatusBadge').textContent, 'Not connected');

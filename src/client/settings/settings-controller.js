@@ -278,7 +278,20 @@
       if (feedDown) {
         isErr = true;
         const since = formatIstTimestamp(u.wsErrorSince);
-        metaText += ` Live feed down: ${u.wsError}${since ? ` since ${since} IST` : ''}. Prices still update on every poll, and the feed keeps retrying on its own.`;
+        let next = '';
+        try {
+          next = u.wsRetryAt
+            ? new Date(u.wsRetryAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })
+            : '';
+        } catch {
+          next = '';
+        }
+        const why = /HTTP 403/.test(u.wsError || '')
+          ? ' Upstox refuses it while all of your account’s feed connections (2, or 5 with Upstox Plus, across every app and script) are in use.'
+          : '';
+        metaText += ` Live feed down: ${u.wsError}${since ? ` since ${since} IST` : ''}.${why} Prices still update on every poll; ${
+          next ? `next try at ${next} IST.` : 'the feed keeps retrying on its own.'
+        }`;
       }
       metaEl.className = 'help-text' + (isErr ? ' is-err' : '');
       metaEl.textContent = metaText;
