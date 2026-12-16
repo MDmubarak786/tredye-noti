@@ -424,13 +424,18 @@ function obControlsMount() {
         // socket (150 s when polling) turns the clock into a stall warning
         const gapS = (Date.now() - (F.dataAt || Date.now())) / 1000;
         const stalled = !st.tokenExpired && obMktOpen() && gapS > (st.mode === "ws" ? 30 : 150);
-        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : stalled ? `STALLED ${obGap(gapS)}` : (st.state || "LIVE");
+        // the built-in sample stands in when no live stock list is available: never shown as LIVE
+        const uni = obMeta().universe || {};
+        const sample = uni.source === "SAMPLE";
+        const prefix = st.tokenExpired ? "TOKEN EXPIRED" : stalled ? `STALLED ${obGap(gapS)}` : sample ? "SAMPLE" : (st.state || "LIVE");
         const nextClk = `${prefix} ${hrs}:${min}:${sec}`;
         if (clockEl.textContent !== nextClk) clockEl.textContent = nextClk;
         const box = clockEl.parentElement;
-        if (box && box.classList.contains("is-stalled") !== stalled) {
-          box.classList.toggle("is-stalled", stalled);
-          box.title = stalled ? `No market data for ${obGap(gapS)} while NSE is open: prices on the page are not updating` : "";
+        if (box) {
+          const warn = stalled || sample;
+          const tip = stalled ? `No market data for ${obGap(gapS)} while NSE is open: prices on the page are not updating` : uni.note || "";
+          if (box.classList.contains("is-stalled") !== warn) box.classList.toggle("is-stalled", warn);
+          if (box.title !== tip) box.title = tip;
         }
       }
       if (mktWrap && window.NSEMarketHours && typeof window.NSEMarketHours.getMarketStatus === "function") {

@@ -67,7 +67,7 @@ Then open **http://localhost:4600** in your browser.
 | `npm start` | Start the live service & dashboard (`node --env-file-if-exists=.env src/index.js`) |
 | `npm run dev` | Same as `npm start` for local development |
 | `npm run dry-run` | Print a single CLI summary of top setups & alerts and exit (`--dry-run`) |
-| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, backtest cache — 96 tests) |
+| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, backtest cache, stock-list fallback — 102 tests) |
 | `npm run backtest:ob` | Backtest order-block retests on Upstox 3-minute history (`--days 90`, `--offline`); a rerun fetches only the days after the cache ends; see [docs/ORDER_BLOCK_BACKTEST.md](docs/ORDER_BLOCK_BACKTEST.md) |
 | `npm run backtest:trend` | Rebuild the week-by-week rule charts on `/edge` (`data/ob-rule-trend.json`); the server also does this after each close |
 | `npm run preview` | Re-capture the README preview from the running dashboard (`docs/demo.gif`, `preview-dark.jpg`, `preview-light.jpg`, `preview-edge.jpg`). Needs the service up, `ffmpeg`, and a Chromium (`CHROME_PATH`, Playwright's cached Chromium, or Google Chrome); about 2 minutes. `--url`, `--out`, `--keep` (keep the raw PNG slides) |
@@ -88,7 +88,14 @@ Then open **http://localhost:4600** in your browser.
 
 ## Connecting Live Data (Optional: Upstox + Tredye)
 
-Without live credentials, the app falls back to the built-in **NSE Sample Replay** (`RELIANCE`, `ICICIBANK`, `BHARTIARTL`, `TATAMOTORS`, `INFY`, `TCS`, etc.).
+**Upstox (or Zerodha) alone is enough for the full list.** The stock list comes from the first of these that works:
+
+1. **Tredye's live order-flow list**, when available.
+2. **The connected broker's F&O list:** every stock Upstox (or Zerodha) has live futures for, about 218. Names and sectors come from `src/market/fno-sectors.json`. Prices, VWAP, buy %, CVD, POC, book imbalance and futures OI all come from the broker's quotes and live tape. This is also used instead of a Tredye list saved on an earlier day (`data/last-live-snapshot.json`).
+3. **That saved Tredye copy**, if no broker is connected (the page notes its date).
+4. **The built-in NSE Sample Replay** (10 stocks: `RELIANCE`, `ICICIBANK`, `BHARTIARTL`, `TATAMOTORS`, `INFY`, `TCS`, etc.). The header then reads **SAMPLE**, never LIVE, and hovering over it says why.
+
+`/api/state` reports which one is in use (`universeSource`: `TREDYE`, `BROKER`, `TREDYE_SNAPSHOT` or `SAMPLE`) and why (`universeNote`).
 
 ### 1. Upstox Real-Time Quotes, Depth & WebSocket V3
 1. Open **http://localhost:4600/app/settings** (or click **⚙** at the bottom of the left sidebar).
@@ -106,8 +113,8 @@ Instead of Upstox, you can connect via Zerodha's **Kite Model Context Protocol (
 3. Click **Login via Kite MCP** to authorize in your Zerodha browser session (or paste a Bearer token), then click **Verify & Activate MCP** (or set `MARKET_DATA_PROVIDER=zerodha_mcp` in `.env`).
 4. For historical backtests with Zerodha MCP, pass `--provider zerodha-mcp` to `npm run backtest:ob`.
 
-### 2. Tredye Session (`.env`)
-Copy `.env.example` to `.env` and set `TREDYE_EMAIL` + `TREDYE_PASSWORD` (or `TREDYE_COOKIE` from Chrome DevTools `Network` → `/api/orderflow` → `Cookie`).
+### 2. Tredye Session (`.env`, optional)
+Not needed with Upstox or Zerodha connected (see above). To use Tredye's own list, copy `.env.example` to `.env` and set `TREDYE_EMAIL` + `TREDYE_PASSWORD` (or `TREDYE_COOKIE` from Chrome DevTools `Network` → `/api/orderflow` → `Cookie`).
 
 ```bash
 cp .env.example .env

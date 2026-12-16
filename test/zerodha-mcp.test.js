@@ -516,7 +516,9 @@ test('Zerodha MCP endpoints, OAuth login flow, provider switching, and live poll
     // Pre-populate RELIANCE instrument token via MCP search_instruments & run a poll cycle
     await svc.zerodhaMcp._resolveSymbolViaMcp('RELIANCE');
     await svc.runPollCycle({ forceDemo: true, manual: true });
-    assert.equal(svc.state.sourceMode, 'ZERODHA_MCP_LIVE');
+    // Zerodha's live prices land on the demo sample's stocks, but the sample stays labelled a sample
+    assert.equal(svc.state.sourceMode, 'DEMO_REPLAY');
+    assert.equal(svc.state.universeSource, 'SAMPLE');
     const rel = svc.state.stocksBySymbol.get('RELIANCE');
     assert.equal(rel.ltp, 2905);
 

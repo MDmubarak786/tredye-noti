@@ -292,7 +292,8 @@ class TredyeClient {
       const cached = this.loadCachedSnapshot();
       if (cached?.orderflow?.stocks?.length) {
         this.lastError = null;
-        return cached.orderflow;
+        // a copy saved on an earlier day: its list and values are as of `asof`, not now
+        return { ...cached.orderflow, fromSnapshot: true, liveError: v2Err.message };
       }
       // Fallback to legacy v1 endpoint
       return this.requestJson('/api/orderflow');

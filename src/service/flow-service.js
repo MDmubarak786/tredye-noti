@@ -27,6 +27,8 @@ const { createOutcomeSeed, advanceOutcome, buildEdgeReport } = require('../engin
 const { FlowStore } = require('../store/db');
 const { createDashboardServer } = require('../server/server');
 const { createSampleDataset } = require('../../data/sample-fixture');
+// name + sector of each F&O stock, for a stock list built from the broker (which has neither)
+const FNO_STOCKS = require('../market/fno-sectors.json');
 const { printDryRunSummary } = require('./dry-run-printer');
 
 class TredyeFlowService {
@@ -94,6 +96,10 @@ class TredyeFlowService {
       nextPollAt: null,
       pollCount: 0,
       orderflowMeta: { open: false, asof: null, sources: [] },
+      // where the stock list comes from: TREDYE, TREDYE_SNAPSHOT (a copy saved on an earlier day),
+      // BROKER (the connected broker's F&O list) or SAMPLE; the note says why when it is not TREDYE
+      universeSource: null,
+      universeNote: null,
       stocksBySymbol: new Map(),
       detailBySymbol: new Map(),
       flowBySymbol: {},
@@ -409,6 +415,8 @@ class TredyeFlowService {
       upstox: this.upstox.getStatus(),
       zerodhaMcp: this.zerodhaMcp.getStatus(),
       lastError: this.state.lastError,
+      universeSource: this.state.universeSource,
+      universeNote: this.state.universeNote,
       lastPollAt: this.state.lastPollAt,
       nextPollAt: this.state.nextPollAt,
       pollCount: this.state.pollCount,
@@ -622,6 +630,9 @@ class TredyeFlowService {
           bearish: bearItems.length,
           mosaic_cells: stocksOut.filter(s => s.top).length,
           real_charts: candleMap.size,
+          // TREDYE / TREDYE_SNAPSHOT / BROKER / SAMPLE, and why when it is not TREDYE
+          source: this.state.universeSource,
+          note: this.state.universeNote,
         },
         status: 'live',
         clock: `${hh}:${mm}:${ss}`,
@@ -710,34 +721,84 @@ class TredyeFlowService {
       let orderflowData = null;
       let shardResolver = null;
       const useDemo = forceDemo || this.demoMode || !this.client.hasCredentials();
+      const broker = this.getBrokerClient();
+      const tags = this._brokerSourceTags();
+      const keepCurrent = () => ({
+        open: this.state.orderflowMeta?.open,
+        asof: this.state.orderflowMeta?.asof,
+        sources: this.state.orderflowMeta?.sources || [],
+        stocks: [...this.state.stocksBySymbol.values()],
+      });
 
       if (!useDemo) {
+        let tredyeErr = null;
         try {
           orderflowData = await this.client.fetchOrderFlow();
+        } catch (err) {
+          tredyeErr = err;
+        }
+        if (orderflowData && !orderflowData.fromSnapshot) {
           this.state.sourceMode = 'LIVE';
           this.state.authStatus = 'AUTHENTICATED';
           this.state.lastError = null;
           shardResolver = async sh => this.client.fetchOrderFlowShard(sh);
-        } catch (err) {
-          this.state.lastError = err.message;
-          this.state.authStatus = err.status === 401 ? 'AUTH_ERROR' : 'NETWORK_ERROR';
-          if (this.state.stocksBySymbol.size === 0) {
+          this.setUniverseSource('TREDYE');
+        } else {
+          // Tredye's list is unavailable, or all it has is the copy saved on an earlier day. A
+          // connected broker lists every F&O stock (each one with live futures), so that is the list;
+          // a live Tredye list from earlier polls is kept through a passing error instead.
+          const savedDay = orderflowData ? istDay(Number(orderflowData.asof) * 1000) : null;
+          // the reason alone ("Not signed in to Tredye (HTTP 401)"), without the error's own advice
+          const why = tredyeErr ? String(tredyeErr.message).split(/\.\s/)[0].replace(/\.$/, '') : `only a copy saved on ${savedDay}`;
+          if (tredyeErr) {
+            this.state.lastError = tredyeErr.message;
+            this.state.authStatus = tredyeErr.status === 401 ? 'AUTH_ERROR' : 'NETWORK_ERROR';
+          }
+          const connected = Boolean(broker?.isConnected());
+          const keepTredye = connected && this.state.universeSource === 'TREDYE' && this.state.stocksBySymbol.size > 0;
+          const listed = connected && !keepTredye ? await this.brokerUniverse(broker) : [];
+          const brokerName = broker === this.zerodhaMcp ? 'Zerodha' : 'Upstox';
+          if (keepTredye) {
+            orderflowData = keepCurrent();
+            shardResolver = async () => null;
+          } else if (listed.length) {
+            orderflowData = {
+              open: Boolean(getMarketStatus().open),
+              asof: null, // no Tredye values: flow, OI and prices all come from the broker
+              sources: [`${brokerName} F&O list, quotes and live tape`],
+              stocks: listed,
+            };
+            shardResolver = async () => null;
+            this.state.sourceMode = tags.live;
+            this.setUniverseSource('BROKER', `All ${listed.length} F&O stocks from ${brokerName}: Tredye's list is unavailable (${why}).`);
+          } else if (orderflowData) {
+            // the saved copy, with no broker to list the stocks instead (as before)
+            this.state.sourceMode = 'LIVE';
+            this.state.authStatus = 'AUTHENTICATED';
+            this.state.lastError = null;
+            shardResolver = async sh => this.client.fetchOrderFlowShard(sh);
+            this.setUniverseSource(
+              'TREDYE_SNAPSHOT',
+              `Stock list and order-flow values from a copy saved on ${savedDay}: Tredye's live list is unavailable. Connect Upstox or Zerodha in Settings for the current F&O list.`
+            );
+          } else if (this.state.stocksBySymbol.size === 0) {
             const sample = createSampleDataset();
             orderflowData = sample.orderflow;
             shardResolver = async sh => sample.shards[sh];
             this.state.sourceMode = 'DEMO_FALLBACK';
-          } else if (this.getBrokerClient()?.isConnected()) {
-            // Keep existing stock universe so connected broker (Upstox / Zerodha MCP) still updates quotes & candles
-            orderflowData = {
-              open: this.state.orderflowMeta?.open,
-              asof: this.state.orderflowMeta?.asof,
-              sources: this.state.orderflowMeta?.sources || [],
-              stocks: [...this.state.stocksBySymbol.values()],
-            };
+            this.setUniverseSource(
+              'SAMPLE',
+              `Showing ${sample.orderflow.stocks.length} built-in sample stocks: Tredye's list is unavailable (${why})${
+                connected ? ` and ${brokerName} has not listed its F&O stocks yet` : ''
+              }. Connect Upstox or Zerodha in Settings to load every F&O stock.`
+            );
+          } else if (connected) {
+            // keep the current list for this poll (the broker's instruments may still be loading)
+            orderflowData = keepCurrent();
             shardResolver = async () => null;
           } else {
             this.broadcast('state', this.getPublicState());
-            return { ok: false, error: err.message };
+            return { ok: false, error: why };
           }
         }
       } else {
@@ -746,12 +807,14 @@ class TredyeFlowService {
         shardResolver = async sh => sample.shards[sh];
         this.state.sourceMode = 'DEMO_REPLAY';
         this.state.authStatus = this.client.hasCredentials() ? 'DEMO_FORCED' : 'DEMO_NO_CREDENTIALS';
+        this.setUniverseSource('SAMPLE', `Demo: ${sample.orderflow.stocks.length} built-in sample stocks.`);
       }
 
       const stocks = orderflowData?.stocks || [];
       this.state.orderflowMeta = {
         open: Boolean(orderflowData?.open),
-        asof: orderflowData?.asof || Math.floor(Date.now() / 1000),
+        // a broker-built list has no Tredye timestamp: null keeps every Tredye-dated value off
+        asof: orderflowData?.asof === null ? null : orderflowData?.asof || Math.floor(Date.now() / 1000),
         sources: orderflowData?.sources || [],
         totalStocks: stocks.length,
       };
@@ -760,9 +823,6 @@ class TredyeFlowService {
       for (const s of stocks) {
         this.state.stocksBySymbol.set(s.symbol, s);
       }
-
-      const broker = this.getBrokerClient();
-      const tags = this._brokerSourceTags();
       if (broker.isConnected() && stocks.length > 0) {
         if (broker === this.zerodhaMcp && !broker.userProfile && typeof broker.refreshProfile === 'function') {
           broker.refreshProfile().catch(() => {});
@@ -770,7 +830,8 @@ class TredyeFlowService {
         try {
           const quotes = await broker.fetchQuotes(stocks.map(s => s.symbol));
           this.mergeUpstoxTicks(quotes);
-          if (Object.keys(quotes).length > 0) {
+          // live prices on the built-in sample do not make it a live list
+          if (Object.keys(quotes).length > 0 && this.state.universeSource !== 'SAMPLE') {
             this.state.sourceMode = tags.live;
           }
           if (!this.dryRun && !broker.wsConnected) {
@@ -835,6 +896,7 @@ class TredyeFlowService {
 
       this.applyTapeFlow(stocks);
       this.applyLiveOi(stocks);
+      this.applyBrokerTurnover(stocks);
       const ranked = scoreAndRankUniverse(stocks, this.buildScoreOptions());
       this.state.flowBySymbol = ranked.bySymbol;
       this.state.sectors = ranked.sectors;
@@ -1165,6 +1227,48 @@ class TredyeFlowService {
    * strength score and the Setup / Strongest Flow sorts rank on today's data. Cached per stock until
    * its tape changes. Returns how many stocks were refreshed.
    */
+  setUniverseSource(source, note = null) {
+    this.state.universeSource = source;
+    this.state.universeNote = note;
+  }
+
+  /**
+   * Every stock the broker lists futures for (NSE's F&O stocks), as the stock list when Tredye's is
+   * not available: named and sectored from src/market/fno-sectors.json, priced by the broker's
+   * quotes and tape. A stock already in a broker-built list keeps its object, so its live values
+   * carry over between polls. Empty while the broker's instruments have not loaded.
+   */
+  async brokerUniverse(broker) {
+    try {
+      await broker.ensureInstruments?.();
+    } catch {
+      // use whatever instruments are already loaded
+    }
+    const futures = broker?.futuresBySymbol;
+    if (!(futures instanceof Map) || futures.size === 0) return [];
+    return [...futures.keys()]
+      .filter(symbol => broker.getInstrumentKey?.(symbol))
+      .sort()
+      .map(symbol => {
+        const prev = this.state.stocksBySymbol.get(symbol);
+        const known = FNO_STOCKS[symbol];
+        return Object.assign(prev?.listSrc === 'BROKER' ? prev : { symbol }, {
+          name: known?.name || broker.instrumentBySymbol?.get?.(symbol)?.name || symbol,
+          sector: known?.sector || 'Other',
+          listSrc: 'BROKER',
+        });
+      });
+  }
+
+  /** Turnover (₹ crore, volume × VWAP) for broker-listed stocks, which have no Tredye `tv`; it weights the sector averages. */
+  applyBrokerTurnover(stocks) {
+    for (const s of stocks) {
+      if (s.listSrc !== 'BROKER') continue;
+      const px = Number(s.vwap) > 0 ? Number(s.vwap) : Number(s.ltp);
+      if (Number(s.volume) > 0 && px > 0) s.tv = Math.round((Number(s.volume) * px) / 1e7);
+    }
+  }
+
   applyTapeFlow(stocks) {
     const asof = this.state.orderflowMeta?.asof ? this.state.orderflowMeta.asof * 1000 : 0;
     const now = Date.now();
@@ -1205,6 +1309,7 @@ class TredyeFlowService {
     if (stocks.length === 0) return;
     this.applyTapeFlow(stocks);
     this.applyLiveOi(stocks);
+    this.applyBrokerTurnover(stocks);
     const ranked = scoreAndRankUniverse(stocks, this.buildScoreOptions());
     this.state.flowBySymbol = ranked.bySymbol;
     this.state.sectors = ranked.sectors;
