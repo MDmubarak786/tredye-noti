@@ -1029,16 +1029,24 @@ class TredyeFlowService {
 
   updateConfig(partial) {
     const clean = {};
-    if (partial.topN !== undefined) clean.topN = Math.max(1, Math.min(15, Number(partial.topN)));
-    if (partial.pollIntervalSec !== undefined) {
-      clean.pollIntervalSec = Math.max(15, Math.min(300, Number(partial.pollIntervalSec)));
-    }
+    // a number rule must be a number: clamp it into range, or refuse the whole save (400) rather
+    // than store NaN, which would break ranking and the poll loop
+    const num = (key, lo, hi) => {
+      if (partial[key] === undefined) return;
+      const n = typeof partial[key] === 'string' && !partial[key].trim() ? NaN : Number(partial[key]);
+      if (partial[key] === null || !Number.isFinite(n)) {
+        throw Object.assign(new Error(`${key} must be a number`), { status: 400 });
+      }
+      clean[key] = Math.max(lo, Math.min(hi, n));
+    };
+    num('topN', 1, 15);
+    num('pollIntervalSec', 15, 300);
     if (partial.pollAlways !== undefined) clean.pollAlways = Boolean(partial.pollAlways);
-    if (partial.minAgree !== undefined) clean.minAgree = Math.max(1, Math.min(5, Number(partial.minAgree)));
-    if (partial.confirmPolls !== undefined) clean.confirmPolls = Math.max(1, Math.min(5, Number(partial.confirmPolls)));
-    if (partial.obProximityPct !== undefined) clean.obProximityPct = Math.max(0.05, Math.min(5, Number(partial.obProximityPct)));
-    if (partial.cooldownMinutes !== undefined) clean.cooldownMinutes = Math.max(1, Math.min(240, Number(partial.cooldownMinutes)));
-    if (partial.minPrice !== undefined) clean.minPrice = Math.max(0, Number(partial.minPrice));
+    num('minAgree', 1, 5);
+    num('confirmPolls', 1, 5);
+    num('obProximityPct', 0.05, 5);
+    num('cooldownMinutes', 1, 240);
+    num('minPrice', 0, Infinity);
     if (Array.isArray(partial.sectors)) clean.sectors = partial.sectors.map(s => String(s).trim()).filter(Boolean);
     if (Array.isArray(partial.watchlist)) clean.watchlist = partial.watchlist.map(s => String(s).trim().toUpperCase()).filter(Boolean);
     if (Array.isArray(partial.ignoreSymbols)) clean.ignoreSymbols = partial.ignoreSymbols.map(s => String(s).trim().toUpperCase()).filter(Boolean);
@@ -1054,6 +1062,13 @@ class TredyeFlowService {
     return this.config;
   }
 
+  // Poll outside NSE hours too? A rule saved through /api/settings wins; otherwise POLL_ALWAYS in
+  // .env; otherwise no (09:15-15:30 IST on trading days, plus once at startup), as .env.example says.
+  shouldPollAlways() {
+    if (typeof this.config.pollAlways === 'boolean') return this.config.pollAlways;
+    return String(process.env.POLL_ALWAYS || '').trim().toLowerCase() === 'true';
+  }
+
   startPollLoop() {
     if (this.pollTimer) clearInterval(this.pollTimer);
     const intervalMs = Math.max(15, Number(this.config.pollIntervalSec || 60)) * 1000;
@@ -1061,10 +1076,7 @@ class TredyeFlowService {
     this.pollTimer = setInterval(async () => {
       this.maybeRefreshRuleTrend();
       const mkt = getMarketStatus();
-      const pollAlways =
-        this.config.pollAlways !== false ||
-        String(process.env.POLL_ALWAYS || '').toLowerCase() === 'true';
-      if (mkt.open || pollAlways) {
+      if (mkt.open || this.shouldPollAlways()) {
         await this.runPollCycle();
       } else {
         this.state.nextPollAt = Date.now() + intervalMs;
@@ -1453,11 +1465,25 @@ class TredyeFlowService {
     return this.zerodhaMcp.getStatus();
   }
 
-  setMarketProvider(provider = 'upstox') {
+  setMarketProvider(provider = 'upstox', { requireConnected = false } = {}) {
     const norm =
       provider === 'zerodha_mcp' || provider === 'zerodha-mcp' || provider === 'zerodha'
         ? 'zerodha_mcp'
         : 'upstox';
+    if (requireConnected && this.marketProvider !== norm) {
+      const target = norm === 'zerodha_mcp' ? this.zerodhaMcp : this.upstox;
+      if (!target.isConnected()) {
+        return {
+          ok: false,
+          error:
+            norm === 'zerodha_mcp'
+              ? 'Zerodha Kite MCP is not connected: click Login via Kite MCP, then Verify & Activate MCP (that switches to it once it works).'
+              : 'Upstox is not connected: save a 1-Year Analytics Token first.',
+          marketProvider: this.marketProvider,
+          status: this.getBrokerClient().getStatus(),
+        };
+      }
+    }
     if (this.marketProvider !== norm) {
       this.upstox.stopWebSocket();
       this.zerodhaMcp.stopWebSocket();
@@ -1597,6 +1623,7 @@ class TredyeFlowService {
 
     const { server, broadcast } = createDashboardServer(this);
     this.broadcast = broadcast;
+    this.server = server;
 
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -1607,6 +1634,27 @@ class TredyeFlowService {
 
     await this.runPollCycle();
     this.startPollLoop();
+  }
+
+  /**
+   * Shut down cleanly (SIGTERM from a launchd restart, Ctrl-C): close the broker feeds with a
+   * proper WebSocket close so the broker frees the connection at once instead of holding it as
+   * a dropped one, then stop the loops, the server and the database.
+   */
+  stop() {
+    clearInterval(this.pollTimer);
+    this.pollTimer = null;
+    try {
+      this.upstox.stopWebSocket();
+    } catch {}
+    try {
+      this.zerodhaMcp.stopWebSocket();
+    } catch {}
+    this.server?.close();
+    this.server?.closeAllConnections?.();
+    try {
+      this.store.close();
+    } catch {}
   }
 }
 

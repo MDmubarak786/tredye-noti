@@ -223,21 +223,21 @@
 
     if (section) section.classList.toggle('is-connected', Boolean(u.connected));
 
+    // connected, but the live WebSocket feed is failing (e.g. Upstox refusing it with HTTP 403)
+    const feedDown = Boolean(u.connected && !u.wsConnected && u.wsError);
+
     if (badge) {
       let badgeCls = 'status-pill';
       let badgeText = 'Not connected';
       if (u.connected) {
-        badgeCls += ' ok';
+        badgeCls += feedDown ? ' warn' : ' ok';
+        const feed = u.wsConnected ? ' · WS Live' : feedDown ? ' · Live feed down' : '';
         if (u.tokenType === 'analytics') {
-          badgeText = `Connected · 1-Year Analytics Token${u.wsConnected ? ' · WS Live' : ''}`;
+          badgeText = `Connected · 1-Year Analytics Token${feed}`;
         } else if (u.tokenType === 'daily_oauth') {
-          badgeText = `Connected · Daily OAuth${u.user?.userName ? ' · ' + u.user.userName : ''}${
-            u.wsConnected ? ' · WS Live' : ''
-          }`;
+          badgeText = `Connected · Daily OAuth${u.user?.userName ? ' · ' + u.user.userName : ''}${feed}`;
         } else {
-          badgeText = `Connected${u.user?.userName ? ' · ' + u.user.userName : ''}${
-            u.wsConnected ? ' · WS Live' : ''
-          }`;
+          badgeText = `Connected${u.user?.userName ? ' · ' + u.user.userName : ''}${feed}`;
         }
       } else if (u.tokenExpired) {
         badgeCls += ' err';
@@ -275,6 +275,11 @@
         metaText =
           'Your API Key & Secret are already saved on this server. Paste a 1-Year Analytics Token below for one-time setup, or open Daily OAuth Login to re-authorize with saved keys.';
       }
+      if (feedDown) {
+        isErr = true;
+        const since = formatIstTimestamp(u.wsErrorSince);
+        metaText += ` Live feed down: ${u.wsError}${since ? ` since ${since} IST` : ''}. Prices still update on every poll, and the feed keeps retrying on its own.`;
+      }
       metaEl.className = 'help-text' + (isErr ? ' is-err' : '');
       metaEl.textContent = metaText;
     }
@@ -285,7 +290,8 @@
   let zerodhaTransportDirty = false;
   let zerodhaServerTransport = 'auto';
 
-  const renderZerodhaStatus = (z, activeProvider) => {
+  // inputs=false (the periodic status refresh) updates only badges and text, never what is typed
+  const renderZerodhaStatus = (z, activeProvider, { inputs = true } = {}) => {
     const badge = document.getElementById('zerodhaStatusBadge');
     const meta = document.getElementById('zerodhaMeta');
     const urlInput = document.getElementById('zerodhaMcpUrl');
@@ -293,10 +299,10 @@
     const providerSel = document.getElementById('marketProviderSelect');
     const disBtn = document.getElementById('zerodhaDisconnectBtn');
 
-    if (providerSel && activeProvider) providerSel.value = activeProvider;
-    if (urlInput && z.mcpUrl && document.activeElement !== urlInput) urlInput.value = z.mcpUrl;
+    if (inputs && providerSel && activeProvider) providerSel.value = activeProvider;
+    if (inputs && urlInput && z.mcpUrl && document.activeElement !== urlInput) urlInput.value = z.mcpUrl;
     if (z.mcpTransport) zerodhaServerTransport = z.mcpTransport;
-    if (transportSel && z.mcpTransport && document.activeElement !== transportSel) {
+    if (inputs && transportSel && z.mcpTransport && document.activeElement !== transportSel) {
       transportSel.value = ['auto', 'http', 'sse'].includes(z.mcpTransport) ? z.mcpTransport : 'auto';
       transportSel.disabled = z.mcpTransport === 'stdio';
       zerodhaTransportDirty = false;
@@ -311,9 +317,11 @@
       } else if (z.authFailed) {
         cls += ' err';
         txt = 'Auth required · Login via Kite MCP';
-      } else if (z.configured) {
+      } else if (z.hasToken) {
+        // `configured` is always true (the hosted MCP URL is the default), so only a saved
+        // session means there is something to verify
         cls += ' warn';
-        txt = 'Configured · Login / Verify';
+        txt = 'Session saved · Verify';
       }
       if (activeProvider === 'zerodha_mcp') txt += ' · Active';
       badge.className = cls;
@@ -332,7 +340,10 @@
     if (disBtn) disBtn.hidden = !(z.connected || z.hasToken);
   };
 
-  const refreshState = async () => {
+  // The rule fields are filled once (and again after a save), so a status refresh never wipes an
+  // edit in progress; inputs=false refreshes only badges and status text.
+  let rulesLoaded = false;
+  const refreshState = async ({ inputs = true, rules = false } = {}) => {
     try {
       const res = await fetch('/api/state', { cache: 'no-store' });
       if (!res.ok) return;
@@ -340,8 +351,10 @@
       const u = st.upstox || {};
       upstoxSaved = Boolean(u.hasApiKey && u.configured);
       renderUpstoxStatus(u);
-      renderZerodhaStatus(st.zerodhaMcp || {}, st.marketProvider || 'upstox');
+      renderZerodhaStatus(st.zerodhaMcp || {}, st.marketProvider || 'upstox', { inputs });
 
+      if (rulesLoaded && !rules) return;
+      rulesLoaded = true;
       const cfg = st.config || {};
       const setVal = (id, val) => {
         const el = document.getElementById(id);
@@ -362,6 +375,11 @@
 
   initValidation();
   refreshState();
+  // keep the connection badges current (the live feed can drop or recover while this page is open)
+  if (typeof setInterval === 'function') {
+    const statusTimer = setInterval(() => refreshState({ inputs: false }), 15000);
+    statusTimer?.unref?.();
+  }
 
   const initMarketStatus = () => {
     const pill = document.getElementById('settingsMarketPill');
@@ -581,8 +599,11 @@
             `Active provider switched to ${data.marketProvider === 'zerodha_mcp' ? 'Zerodha Kite MCP' : 'Upstox API'}.`,
             'ok'
           );
-          refreshState();
+        } else {
+          // e.g. the chosen broker is not connected: say why, and put the dropdown back
+          setFormStatus(zerodhaStatusMsg, data.error || 'Failed to switch market data provider.', 'err');
         }
+        refreshState();
       } catch {
         setFormStatus(zerodhaStatusMsg, 'Failed to switch market data provider.', 'err');
       } finally {
@@ -743,17 +764,27 @@
       if (saveRulesBtn) saveRulesBtn.disabled = true;
       setFormStatus(rulesStatus, 'Saving rules & refreshing live snapshot…');
       try {
-        await fetch('/api/settings', {
+        const res = await fetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        await fetch('/api/poll', {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          setFormStatus(rulesStatus, `Rules not saved: ${data.error || `server error (HTTP ${res.status})`}.`, 'err');
+          return;
+        }
+        const pollRes = await fetch('/api/poll', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
         });
-        setFormStatus(rulesStatus, 'Rules saved and live feed refreshed.', 'ok');
+        setFormStatus(
+          rulesStatus,
+          pollRes.ok ? 'Rules saved and live feed refreshed.' : 'Rules saved; they apply from the next poll.',
+          'ok'
+        );
+        refreshState({ rules: true }); // show the values as saved (the server clamps them into range)
       } catch {
         setFormStatus(rulesStatus, 'Failed to save rules. Please try again.', 'err');
       } finally {

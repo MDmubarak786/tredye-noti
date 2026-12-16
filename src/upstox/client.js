@@ -290,6 +290,9 @@ class UpstoxClient {
       wsTickAt: this.wsTickAt || null,
       wsActiveStocks: activeCount(this.wsTickAtBySymbol, Date.now()),
       wsSilentReconnects: this.wsSilentReconnects,
+      // why the live feed is down, and since when (null once it opens or is stopped on purpose)
+      wsError: this.wsError || null,
+      wsErrorSince: this.wsErrorSince || null,
       instrumentsMapped: this.instrumentBySymbol.size,
       futuresMapped: this.futuresBySymbol.size,
       futuresLive: this.futureTicks.size,
@@ -920,6 +923,8 @@ class UpstoxClient {
         this.wsConnected = true;
         this.wsAttempts = 0;
         this.lastError = null;
+        this.wsError = null;
+        this.wsErrorSince = null;
         this.wsOpenedAt = Date.now();
         this.startWsWatchdog();
 
@@ -1044,6 +1049,7 @@ class UpstoxClient {
 
       ws.on('error', err => {
         this.lastError = err?.message || 'Upstox WebSocket error';
+        if (this.ws === ws) this.noteWsError(this.lastError);
       });
 
       ws.on('close', () => {
@@ -1060,7 +1066,18 @@ class UpstoxClient {
     } catch (err) {
       this.wsConnected = false;
       this.lastError = err.message;
+      this.noteWsError(err.message);
     }
+  }
+
+  /**
+   * Why the live feed is down, kept apart from lastError (which a later successful REST call
+   * clears) so the Settings page can say so until the socket opens again.
+   */
+  noteWsError(message) {
+    const refused = /Unexpected server response: (\d+)/.exec(String(message || ''));
+    if (!this.wsError) this.wsErrorSince = Date.now();
+    this.wsError = refused ? `Upstox refused the live feed (HTTP ${refused[1]})` : String(message || 'WebSocket error');
   }
 
   /** Every 10 s: an open socket with no stock tick for too long in market hours is reconnected. */
@@ -1101,6 +1118,9 @@ class UpstoxClient {
       this.wsWantedKeys = [];
       clearInterval(this.wsWatchdog);
       this.wsWatchdog = null;
+      // stopped on purpose (disconnect, provider switch, shutdown): not a failure
+      this.wsError = null;
+      this.wsErrorSince = null;
     }
     this.wsConnected = false;
     if (this.ws) {

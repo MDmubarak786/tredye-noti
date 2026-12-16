@@ -152,8 +152,13 @@ function createDashboardServer(appController) {
 
   // Update settings
   app.post('/api/settings', (req, res) => {
-    const updated = appController.updateConfig(req.body || {});
-    res.json({ ok: true, config: updated });
+    try {
+      const updated = appController.updateConfig(req.body || {});
+      res.json({ ok: true, config: updated });
+    } catch (err) {
+      const status = Number.isInteger(err?.status) && err.status >= 400 ? err.status : 500;
+      res.status(status).json({ ok: false, error: err?.message || 'Failed to save settings' });
+    }
   });
 
   // Upstox OAuth2 & Real-time Feed Endpoints
@@ -231,8 +236,10 @@ function createDashboardServer(appController) {
   // Market Data Provider Switch & Zerodha Kite MCP Endpoints
   app.post('/api/provider', (req, res) => {
     const provider = req.body?.provider ?? req.body?.marketProvider ?? 'upstox';
-    const out = appController.setMarketProvider(provider);
-    res.json(out);
+    // from the Settings page, only switch to a broker that is connected: switching to one that
+    // is not would cut off market data, and the choice is saved to .env for the next start
+    const out = appController.setMarketProvider(provider, { requireConnected: true });
+    res.status(out.ok === false ? 400 : 200).json(out);
   });
 
   app.get('/api/zerodha/status', (_req, res) => {

@@ -18,6 +18,22 @@ if (require.main === module) {
     console.error('Fatal error starting Tredye Flow Alerts:', err);
     process.exit(1);
   });
+
+  // launchd restarts send SIGTERM: close the broker feeds properly first (a socket that is just
+  // dropped can keep counting against the broker's connection limit), then exit within a second
+  let stopping = false;
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+      if (stopping) return;
+      stopping = true;
+      try {
+        service.stop();
+      } catch (err) {
+        console.error('Error during shutdown:', err.message);
+      }
+      setTimeout(() => process.exit(0), 1000);
+    });
+  }
 }
 
 module.exports = {
