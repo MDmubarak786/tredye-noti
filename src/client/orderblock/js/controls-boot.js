@@ -518,7 +518,9 @@ const TX_REAL = 11.6, TX_MAX = 1.39;
 const FOOT_TXT = '';
 function computeScale() {
   const W = window.innerWidth, H = window.innerHeight;
-  S.stacked = W < 800 || W / H < 1.05;
+  // a phone held sideways (844–932 × 375–430) is wide enough for the stage but too short for it (availH floors at 400
+  // under the top bar): it takes the phone layout's short-frame variant (phShort, the same 500 px line)
+  S.stacked = W < 800 || W / H < 1.05 || H <= 500;
   S.crest2 = false;
   S.dpr = Math.min(2, window.devicePixelRatio || 1);
   S.reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);

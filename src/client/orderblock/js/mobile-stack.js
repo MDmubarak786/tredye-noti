@@ -57,11 +57,14 @@ function phSideVars(e, side, ev) {
 
 /* ---------------- geometry for a content width W ---------------- */
 // a short frame (landscape phone): the row variant from 600 wide and a plume capped so the flow and its header fit one
-// screen under the nav (the composite is the plume + ~63 px, the header 34)
+// screen under the nav. Under the nav: a 6 px gap, the strip's tabs 40, the header 34, then the composite,
+// H = 20 + (T1 - T0 + 12) * fx + 30 (+ 14 when the bearish caption takes its own row); HdP = plume / fx + 152 and
+// layout puts T1 - T0 at HdP - 108, so H = 50 + plume + 56 * fx (+ 14) and the plume gets
+// innerHeight - navH - 144 - 56 * fx.
 function phShort(W) { return window.innerHeight <= 500 && W >= 600; }
 function phGeo(W) {
   const short = phShort(W), wide = W >= 700 || short, AX = 48, fx = (W - AX) / 636;   // design x 66..702 → css AX..W (the axis column is AX wide)
-  const plumeH = short ? Math.max(150, Math.min(0.6 * W, window.innerHeight - (PH.navH || 40) - 106)) : wide ? 0.6 * W : 1.05 * W;   // the plume area, css px
+  const plumeH = short ? Math.max(150, Math.min(0.6 * W, window.innerHeight - (PH.navH || 40) - 144 - 56 * fx)) : wide ? 0.6 * W : 1.05 * W;   // the plume area, css px
   return {
     W, wide, short, AX, fx, HdP: Math.round(plumeH / fx) + 152, crestH: wide ? 120 : 100, secCols: wide ? 5 : W < 360 ? 2 : 3,
     tier: { c4: { n: wide ? 8 : 4, base: 64 }, c3: { n: wide ? 5 : 3, base: 84 }, c2: { n: wide ? 4 : 2, base: 100 } },
@@ -116,7 +119,7 @@ async function phBuild(gen) {
   const B = { gen, M: m, W, geo, wide: geo.wide, secs: [], tiers: [], tiles: [], tileBy: {}, bays: [], lens: {}, eventBay: null };
   const holder = el('div', 'phnext'); PH.page.appendChild(holder);
   const body = B.body = el('div', 'phbody' + (geo.wide ? ' wide' : '') + (geo.wide && W < 700 ? ' r3' : ''), holder);   // each body carries its own variant
-  const steps = [phBuildMarket, b => phBuildFlow(b, 0), b => phBuildFlow(b, 1), b => phBuildFlow(b, 2), b => phBuildBranch(b, 1), b => phBuildBays(b, 1), b => phBuildBranch(b, -1), b => { phBuildBays(b, -1); phBuildEvent(b); }, phBuildFoot];
+  const steps = [phBuildMarket, b => phBuildFlow(b, 0), b => phBuildFlow(b, 1), b => phBuildFlow(b, 2), b => phBuildBranch(b, 1), b => phBuildBays(b, 1), b => phBuildBranch(b, -1), b => { phBuildBays(b, -1); phBuildEvent(b); }, phBuildStrip, phBuildFoot];
   B.ms = [];
   for (const step of steps) {
     if (gen !== PH.gen || m !== M || !S.stacked) { phZero(holder); holder.remove(); return; }   // !S.stacked: the frame went to the desktop stage
@@ -145,6 +148,8 @@ function phSwap(B, holder) {
   PH.secs = B.secs; PH.flow = B.flow; PH.lens = B.lens; PH.tiers = B.tiers; PH.tiles = B.tiles; PH.tileBy = B.tileBy;
   PH.bays = B.bays; PH.eventBay = B.eventBay; PH.rail = B.rail; PH.buildMs = B.ms;
   G = PH.flow ? PH.flow.Gp : G;                          // threadPts / shimmer helpers read G: the phone's own layout
+  PH.spine = null;                                       // the old body's nodes: phSpineLayout places the new ones
+  phStripInit(B);                                        // the page the reader was on, at once
   phCrest(B);                                            // PULSE is one global: the crest is built in its visible box, last
   phSpineLayout();
   phAnchorRestore(a); PH.lastAnchor = a;
@@ -183,7 +188,7 @@ function phNavBottom() { return PH.nav ? PH.nav.getBoundingClientRect().bottom :
 function phAnchorCapture() {
   if (!PH.body) return null;
   if (window.scrollY < 2) return { top: true };
-  const nb = phNavBottom(), list = [...PH.body.querySelectorAll('[data-anchor]')];
+  const nb = phNavBottom(), list = [...PH.body.querySelectorAll('[data-anchor]')].filter(e => !phOffPage(e));   // not in a strip page off screen
   const rec = (e, r) => { const st = e.closest('[data-station]'); return { key: e.dataset.anchor, off: r.top - nb, frac: r.top < nb ? (nb - r.top) / Math.max(1, r.height) : 0, st: st && st.dataset.station }; };
   for (let i = 0; i < list.length; i++) {
     const r = list[i].getBoundingClientRect(); if (r.bottom <= nb + 1) continue;
@@ -200,6 +205,7 @@ function phAnchorRestore(a) {
   if (a.top) { if (window.scrollY) window.scrollTo({ top: 0, behavior: 'instant' }); return; }
   const e = PH.body.querySelector(`[data-anchor="${a.key}"]`) || (a.st && PH.body.querySelector(`[data-station="${a.st}"]`));
   if (!e) return;
+  phStripShow(e);
   // the same element at the same place: by the fraction scrolled past when it started above the nav (its height may
   // differ in the new layout, e.g. after a rotation), else by its offset under the nav
   const r = e.getBoundingClientRect(), same = e.dataset.anchor === a.key;
@@ -306,7 +312,7 @@ function phBuildFlow(B, phase) {
   const draw = f => { const kSave = S.k; S.k = fx * S.dpr; S.noText = true; try { return f(); } finally { S.k = kSave; S.noText = false; } };
   if (phase === 0) {
     const rec = phSection(B, 'flow', 'flow', 'flow');
-    const hd = phHead(rec.el, 'hd:flow', `<b>FLOW</b><span>${fmtMin(obOpenMin())} → ${obEndLabel()}</span>`);
+    const hd = phHead(rec.el, 'hd:flow', `<b>FLOW</b><span>${fmtMin(obOpenMin())} → ${obEndLabel()}</span><em class="phhint">HOLD TO SCRUB</em>`);
     // replay the build show (the desktop's R / double-click): every section plays its intro again
     const rp = el('button', 'phreplay', hd, '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8.4a5.2 5.2 0 1 1-1.6-4.1"/><path d="M11.9 1.6v3h-3"/></svg>');
     rp.type = 'button'; rp.dataset.act = 'replay'; rp.setAttribute('aria-label', 'Replay the build'); rp.title = 'Replay';
@@ -598,6 +604,81 @@ function phBuildFoot(B) {
   B.spine = el('div', 'sspine phspine', B.body);
 }
 
+/* ---------------- the strip: Flow → Contenders → Ranks side by side (the desktop's left → right pipeline) ----------------
+   Built from the finished sections: the flow section, each branch's head + lens band, each branch's tiers move into
+   three pages of a horizontal scroll-snap strip (bullish above bearish on each); the setups stay below it. Intros
+   watch their own elements (the lens, each tier), so they play when their page comes into view. The strip's height
+   follows the page on screen (interpolated while swiping) and the spine's nodes follow it (phSpineReflow). */
+const PH_PAGES = [['flow', 'FLOW'], ['cont', 'CONTENDERS'], ['ranks', 'RANKS']];
+function phBuildStrip(B) {
+  const flowRec = B.secs.find(r => r.key === 'flow'); if (!flowRec) return;
+  const wrap = el('div', 'phstripw'); flowRec.el.before(wrap);
+  const tabs = el('div', 'phtabs', wrap); tabs.setAttribute('role', 'tablist');
+  PH_PAGES.forEach(([k, t], i) => { const b = el('button', 'phtab', tabs, t); b.type = 'button'; b.dataset.act = 'page'; b.dataset.i = String(i); b.setAttribute('role', 'tab'); });
+  const strip = el('div', 'phstrip', wrap);
+  const pages = PH_PAGES.map(([k]) => { const pg = el('div', 'phpg', strip); pg.dataset.pg = k; return pg; });
+  pages[0].appendChild(flowRec.el);
+  [1, -1].forEach(side => {
+    const sd = phSd(side), rec = B.secs.find(r => r.key === 'branch:' + sd); if (!rec) return;
+    const hd = rec.el.querySelector(`[data-anchor="hd:${sd}"]`), lens = rec.lens && rec.lens.el, tiers = rec.el.querySelector('.phtiers');
+    const c = phSideVars(el('div', 'phpgside', pages[1]), side); c.dataset.station = sd;
+    if (hd) c.appendChild(hd); if (lens) c.appendChild(lens);
+    const r = phSideVars(el('div', 'phpgside', pages[2]), side); r.dataset.station = sd;
+    phHead(r, `hd:${sd}:ranks`, `<b>${PH_TRI[side]}${side > 0 ? 'BULLISH' : 'BEARISH'}</b><span>RANKS ${phRankSpan(B.M, side)}</span>`, side > 0 ? 'up' : 'dn');
+    if (tiers) r.appendChild(tiers);
+  });
+  B.strip = { wrap, tabs, strip, pages };
+}
+function phRankSpan(m, side) {
+  const r = m.selected.filter(s => s.side === side && !s.event && !s.pick).map(s => s.rank);
+  return r.length ? `${String(Math.min(...r)).padStart(2, '0')}–${String(Math.max(...r)).padStart(2, '0')}` : '';
+}
+function phPageOf(e) { const S0 = PH.strip; if (!S0 || !e) return -1; return S0.pages.findIndex(pg => pg.contains(e)); }
+function phOffPage(e) { const k = phPageOf(e); return k >= 0 && k !== Math.round(phPageF()); }
+function phPageF() { const S0 = PH.strip; if (!S0) return 0; const w = S0.strip.clientWidth || 1; return clamp(S0.strip.scrollLeft / w, 0, S0.pages.length - 1); }
+/* the strip's height for a scroll position: the pages' heights blended between the two in view */
+function phStripFit() {
+  const S0 = PH.strip; if (!S0) return;
+  const f = phPageF(), i = Math.floor(f), j = Math.min(S0.pages.length - 1, i + 1), q = f - i;
+  const h = S0.pages[i].offsetHeight * (1 - q) + S0.pages[j].offsetHeight * q;
+  if (Math.abs((S0.h || 0) - h) > 0.5) { S0.h = h; S0.strip.style.height = h.toFixed(1) + 'px'; phSpineReflow(); }
+  const on = Math.round(f);
+  if (on !== S0.on) {
+    S0.on = on;
+    S0.tabs.querySelectorAll('.phtab').forEach((b, k) => { b.classList.toggle('on', k === on); b.setAttribute('aria-selected', String(k === on)); });
+    S0.pages.forEach((pg, k) => { pg.classList.toggle('phoff', k !== on); pg.setAttribute('aria-hidden', String(k !== on)); });
+    phSpineReflow();
+  }
+}
+/* page k: smooth (a tab, a nav chip) or at once (a jump that measures right after, a rebuild) */
+function phStripGo(k, smooth) {
+  const S0 = PH.strip; if (!S0) return;
+  k = clamp(k | 0, 0, S0.pages.length - 1); PH.stripPage = k;
+  const left = k * S0.strip.clientWidth;
+  if (smooth === false) { S0.strip.style.scrollSnapType = 'none'; S0.strip.scrollLeft = left; S0.strip.style.scrollSnapType = ''; phStripFit(); }
+  else S0.strip.scrollTo({ left, behavior: 'smooth' });
+}
+/* an element in a page off screen: its page first (at once), so it can be measured and scrolled to */
+function phStripShow(e) { const k = phPageOf(e); if (k >= 0 && k !== Math.round(phPageF())) phStripGo(k, false); }
+function phStripInit(B) {
+  const S0 = PH.strip = B.strip || null; if (!S0) return;
+  S0.on = -1; S0.h = 0;
+  let raf = 0, t = 0;
+  S0.strip.addEventListener('scroll', () => {
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; phStripFit(); });
+    clearTimeout(t); t = setTimeout(() => {                         // settled on a page
+      const k = Math.round(phPageF()); if (k === PH.stripPage) return;
+      PH.stripPage = k; phAnchorSave();
+      // a page switched while reading far down the last one: bring the strip's top back under the nav
+      const top = S0.wrap.getBoundingClientRect().top - phNavBottom();
+      if (top < -40) window.scrollTo({ top: Math.max(0, window.scrollY + top - 6), behavior: 'smooth' });
+      phNavActive();
+    }, 140);
+  }, { passive: true });
+  if (window.ResizeObserver) { const ro = new ResizeObserver(() => { S0.h = -1; phStripFit(); }); S0.pages.forEach(pg => ro.observe(pg)); PH.obs.push(ro); }
+  phStripGo(PH.stripPage || 0, false);
+}
+
 /* ---------------- spine, station nodes, count badges (placed once the page is laid out) ---------------- */
 function phSpineLayout() {
   const body = PH.body; if (!body) return;
@@ -606,34 +687,47 @@ function phSpineLayout() {
   const yOf = e => { let y = 0; while (e && e !== body) { y += e.offsetTop; e = e.offsetParent; } return y; };
   const mid = e => yOf(e) + e.offsetHeight / 2;
   const nodes = [];
-  const add = (key, y, cls, cnt, extra) => {
-    const n = el('div', 'node phnode ' + cls, body); css(n, { top: y }); n.dataset.node = key;
+  // pos(): the node's y now (the strip's height moves what is below it); pg: the strip page it stands for (hidden on
+  // the others)
+  const add = (key, pos, cls, cnt, extra, pg) => {
+    const n = el('div', 'node phnode ' + cls, body); n.dataset.node = key;
     if (cls.includes('beacon')) el('div', 'ring', n);
     let c = null;
-    if (cnt != null) { c = phCntBtn(body, cnt, 'list', extra, 'phncnt' + (key.endsWith('setups') ? ' c6' : '')); css(c, { top: y + 9 }); c.setAttribute('aria-label', `${cnt}: open the list`); }
-    nodes.push({ key, el: n, y, cnt: c });
+    if (cnt != null) { c = phCntBtn(body, cnt, 'list', extra, 'phncnt' + (key.endsWith('setups') ? ' c6' : '')); c.setAttribute('aria-label', `${cnt}: open the list`); }
+    nodes.push({ key, el: n, y: 0, cnt: c, pos, pg: pg == null ? -1 : pg });
   };
   const hdM = body.querySelector('[data-anchor="hd:market"]'), F = PH.flow;
-  if (hdM) add('market', mid(hdM), 'beacon');
+  if (hdM) add('market', () => mid(hdM), 'beacon');
   // flow: every stock leaves the origin on the zero split; the gate (its contenders) closes the flow station
-  if (F) { add('flow', yOf(F.el) + F.Y(F.Gp.yT), 'dia st', M.lanes.length, { filter: 'all' }); add('gate', yOf(F.el) + F.H - 6, 'st gate', M.selected.length, { filter: 'contenders' }); }
+  if (F) { add('flow', () => yOf(F.el) + F.Y(F.Gp.yT), 'dia st', M.lanes.length, { filter: 'all' }, phPageOf(F.el)); add('gate', () => yOf(F.el) + F.H - 6, 'st gate', M.selected.length, { filter: 'contenders' }, phPageOf(F.el)); }
   [1, -1].forEach(side => {
     const sd = phSd(side), L = PH.lens[side], hs = body.querySelector(`[data-anchor="hd:${sd}:setups"]`);
     const nC = M.selected.filter(s => s.side === side).length, nP = (side > 0 ? M.buyPicks : M.sellPicks).length;
-    if (L) add('lens:' + sd, yOf(L.el) + L.slitY, 'st lens ' + (side > 0 ? 'up' : 'dn'), nC, { filter: 'contenders', side: String(side) });
-    if (hs) add(sd + ':setups', mid(hs), 'st set ' + (side > 0 ? 'up' : 'dn'), nP, { filter: 'setups', side: String(side) });
+    if (L) add('lens:' + sd, () => yOf(L.el) + L.slitY, 'st lens ' + (side > 0 ? 'up' : 'dn'), nC, { filter: 'contenders', side: String(side) }, phPageOf(L.el));
+    if (hs) add(sd + ':setups', () => mid(hs), 'st set ' + (side > 0 ? 'up' : 'dn'), nP, { filter: 'setups', side: String(side) });
   });
-  const ev = body.querySelector('[data-anchor="hd:event"]'); if (ev) add('event', mid(ev), 'st ev');
-  const top = nodes.length ? nodes[0].y : 0, last = PH.bays.length ? PH.bays[PH.bays.length - 1].el : null;
-  const endEl = PH.eventBay ? PH.eventBay.el : last;
-  const bottom = endEl ? yOf(endEl) + endEl.offsetHeight : body.offsetHeight;
-  const H = Math.max(1, bottom - top);
-  css(sp, { top, height: H });
+  const ev = body.querySelector('[data-anchor="hd:event"]'); if (ev) add('event', () => mid(ev), 'st ev');
+  const last = PH.bays.length ? PH.bays[PH.bays.length - 1].el : null, endEl = PH.eventBay ? PH.eventBay.el : last;
+  PH.spine = { el: sp, top: 0, bottom: 0, nodes, end: () => endEl ? yOf(endEl) + endEl.offsetHeight : body.offsetHeight };
+  phSpineReflow();
+}
+/* the nodes and the spine's run, placed for the layout now: on build, and whenever the strip's height or page changes */
+function phSpineReflow() {
+  const P = PH.spine; if (!P) return;
+  const on = PH.strip ? Math.round(phPageF()) : -1;
+  P.nodes.forEach(n => {
+    n.y = n.pos(); css(n.el, { top: n.y }); if (n.cnt) css(n.cnt, { top: n.y + 9 });
+    const hide = n.pg >= 0 && n.pg !== on;
+    if (n.hide !== hide) { n.hide = hide; n.el.classList.toggle('phpghide', hide); if (n.cnt) n.cnt.classList.toggle('phpghide', hide); }
+  });
+  const shown = P.nodes.filter(n => !n.hide);
+  const top = shown.length ? shown[0].y : 0, bottom = P.end(), H = Math.max(1, bottom - top);
+  P.top = top; P.bottom = bottom;
+  css(P.el, { top, height: H });
   // brighter at the setups: gradient stops at the two setup runs
-  const at = key => { const n = nodes.find(o => o.key === key); return n ? clamp((n.y - top) / H * 100, 0, 100) : 50; };
-  sp.style.setProperty('--s1', at('bull:setups').toFixed(1) + '%'); sp.style.setProperty('--s2', at('lens:bear').toFixed(1) + '%');
-  sp.style.setProperty('--s3', at('bear:setups').toFixed(1) + '%');
-  PH.spine = { el: sp, top, bottom, nodes };
+  const at = key => { const n = shown.find(o => o.key === key); return n ? clamp((n.y - top) / H * 100, 0, 100) : 50; };
+  P.el.style.setProperty('--s1', at('bull:setups').toFixed(1) + '%'); P.el.style.setProperty('--s2', at('bear:setups') > 0 ? ((at('bull:setups') + at('bear:setups')) / 2).toFixed(1) + '%' : '50%');
+  P.el.style.setProperty('--s3', at('bear:setups').toFixed(1) + '%');
 }
 
 /* ---------------- station nav ---------------- */
@@ -651,6 +745,7 @@ function phNavCounts() {
 function phStationEl(k) { return PH.body && PH.body.querySelector(`[data-station="${k}"]`); }
 function phScrollToEl(e, off, smooth) {
   if (!e) return;
+  const k = phPageOf(e); if (k >= 0) phStripGo(k, smooth !== false && Math.abs(k - phPageF()) <= 1.01 ? undefined : false);
   const y = window.scrollY + e.getBoundingClientRect().top - phNavBottom() - (off == null ? 6 : off);
   window.scrollTo({ top: Math.max(0, y), behavior: smooth === false ? 'instant' : 'smooth' });
 }
@@ -662,7 +757,7 @@ function phNavActive() {
   if (PH.navHold) { if (performance.now() - PH.lastScroll < 160 && performance.now() - PH.navHold.t < 2500) { phNavLight(PH.navHold.to); return; } PH.navHold = null; }
   const line = phNavBottom() + window.innerHeight * 0.35;
   let act = 'market';
-  if (window.scrollY >= 4) PH.body.querySelectorAll('[data-station]').forEach(e => { if (e.getBoundingClientRect().top <= line) act = e.dataset.station; });
+  if (window.scrollY >= 4) PH.body.querySelectorAll('[data-station]').forEach(e => { if (!phOffPage(e) && e.getBoundingClientRect().top <= line) act = e.dataset.station; });
   phNavLight(act);
 }
 function phObserveNav() { phNavActive(); }
@@ -731,7 +826,15 @@ PH.drawOverlay = function (now) {
   const ctx = F.octx, k = S.dpr, fx = F.fx, Gp = F.Gp, u = 1 / fx;
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, F.cv.over.width, F.cv.over.height);
   if (PH.overUnder) { ctx.save(); try { PH.overUnder(ctx, now || performance.now(), F); } finally { ctx.restore(); } }   // particles, flashes (motion layer)
-  const h = PH.sel; if (!h) return;
+  const fs = PH.fscrub;
+  if (fs) {                                                          // the flow scrub's time cursor
+    ctx.save(); ctx.setTransform(k * fx, 0, 0, k * fx, k * (F.AX - 66 * fx), k * (F.padT - F.yO * fx));
+    ctx.strokeStyle = 'rgba(232,241,255,.55)'; ctx.lineWidth = u; ctx.setLineDash([3 * u, 3 * u]);
+    ctx.beginPath(); ctx.moveTo(fs.x, Gp.T0 - 6); ctx.lineTo(fs.x, Gp.T1 + 6); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore();
+  }
+  const h = PH.sel;
+  if (!h) return;
   const g0 = G; G = Gp;
   try {
     ctx.setTransform(k * fx, 0, 0, k * fx, k * (F.AX - 66 * fx), k * (F.padT - F.yO * fx));
@@ -755,6 +858,11 @@ PH.drawOverlay = function (now) {
         ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.beginPath(); ctx.arc(690, y, 2.2 * u, 0, 7); ctx.fill();
         ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.setLineDash([u, 3 * u]); ctx.beginPath(); ctx.moveTo(592 + len, y); ctx.lineTo(690, y); ctx.stroke(); ctx.setLineDash([]);
       }
+      if (fs) {                                                      // the scrubbed minute on its line
+        ctx.shadowColor = `rgba(${rgb},1)`; ctx.shadowBlur = 10 * k; ctx.fillStyle = `rgba(${SCHOT[s.side > 0 ? 1 : -1]},1)`;
+        ctx.beginPath(); ctx.arc(fs.x, fs.y, 4.5 * u, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(fs.x, fs.y, 2 * u, 0, 7); ctx.fill();
+      }
       ctx.restore();
     } else if (h.kind === 'sector') {
       ctx.save();
@@ -777,7 +885,10 @@ PH.drawOverlay = function (now) {
 /* ---------------- the pointer router: every surface opens the right thing ---------------- */
 function phRouterBind(root) {
   let st = null;
-  const clearHold = () => { if (st && st.hold) { clearTimeout(st.hold); st.hold = 0; } };
+  const clearHold = () => { if (st && st.hold) { clearTimeout(st.hold); st.hold = 0; } if (st && st.fh) { clearTimeout(st.fh); st.fh = 0; } };
+  // a scrub owns the finger: the page and the strip must not scroll under it (only a non-passive touchmove can stop that)
+  root.addEventListener('touchmove', e => { if (PH.scrubbing && e.cancelable) e.preventDefault(); }, { passive: false });
+  root.addEventListener('contextmenu', e => { if (PH.scrubbing || (PH.flow && PH.flow.el.contains(e.target))) e.preventDefault(); });
   root.addEventListener('pointerdown', e => {
     if (e.button > 0) return;
     PH.finger = true;
@@ -786,12 +897,30 @@ function phRouterBind(root) {
     if (!e.target.closest('.phnav')) PH.navHold = null;
     const crest = e.target.closest('.phcrest');
     if (crest && !e.target.closest('.ptag')) st.crest = crest;
+    const F = PH.flow;
+    // the flow: press and hold (still) to scrub the day; a plain sideways swipe pages the strip instead
+    if (F && F.el.contains(e.target) && !st.wasScrolling) {
+      const { xd, yd } = phFlowXY(F, e.clientX, e.clientY);
+      if (xd >= 56 && xd <= 600 && yd >= F.Gp.T0 - 8 && yd <= F.Gp.T1 + 8) {
+        st.lx = e.clientX; st.ly = e.clientY;
+        st.fh = setTimeout(() => {
+          if (!st || st.moved > 8) return;
+          st.fh = 0; st.fhold = true; PH.scrubbing = true;
+          if (PH.hurry && PH.introBusy()) PH.hurry();
+          try { if (navigator.vibrate) navigator.vibrate(8); } catch (x) { }
+          phFlowScrub(st, { clientX: st.lx, clientY: st.ly });
+        }, 300);
+      }
+    }
     const pick = e.target.closest('.phpick');
     if (pick && !st.wasScrolling) st.hold = setTimeout(() => { if (!st || st.moved > 10) return; st.held = true; phOpenStock(pick.dataset.k, phCtxSetups(), { from: 'rail' }); }, 480);
   }, { passive: true });
   root.addEventListener('pointermove', e => {
     if (!st || e.pointerId !== st.id) return;
+    st.lx = e.clientX; st.ly = e.clientY;
+    if (st.fhold) { phFlowScrub(st, e); return; }                  // a scrub: the finger moves the cursor, any way
     const dx = e.clientX - st.x, dy = e.clientY - st.y; st.moved = Math.max(st.moved, Math.hypot(dx, dy));
+    if (st.moved > 8 && st.fh) { clearTimeout(st.fh); st.fh = 0; }
     if (st.moved > 10) clearHold();
     if (!st.lock && st.moved >= 8) st.lock = Math.abs(dx) > Math.abs(dy) ? 'h' : 'v';
     if (st.lock === 'h' && st.crest) { if (!st.scrub && PH.hurry && PH.introBusy()) PH.hurry(); phScrub(st, e); }
@@ -799,6 +928,7 @@ function phRouterBind(root) {
   const end = e => {
     if (!st || e.pointerId !== st.id) return;
     const s0 = st; st = null; PH.finger = false; clearHold();
+    if (s0.fhold) { PH.scrubbing = false; phFlowScrubEnd(s0, e.type !== 'pointercancel'); return; }
     if (e.type === 'pointercancel') { if (s0.scrub) phScrubEnd(s0, false); return; }
     if (s0.scrub) { phScrubEnd(s0, true); return; }
     if (s0.held) return;
@@ -847,7 +977,12 @@ function phTap(e, target) {
   if (F && F.el.contains(target)) {
     const r = F.el.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
     const xd = 66 + (x - F.AX) / F.fx, yd = F.yO + (y - F.padT) / F.fx, Gp = F.Gp;
-    if (xd >= 56 && xd <= 704 && yd >= Gp.T0 - 2 && yd < Gp.T1 + 2) {
+    // over the plume: the line drawn nearest the finger at that minute (within ~22 css px); right of NOW the comb is
+    // still one row per stock in rank order
+    if (xd >= 56 && xd <= 592 && yd >= Gp.T0 - 8 && yd <= Gp.T1 + 8) {
+      const hit = phFlowPick(F, xd, yd, 22 / F.fx);
+      if (hit) { phOpenLane(hit.s, target); return; }
+    } else if (xd > 592 && xd <= 704 && yd >= Gp.T0 - 2 && yd < Gp.T1 + 2) {
       const lane = clamp(Math.floor((yd - Gp.T0) / Gp.P), 0, M.lanes.length - 1);
       phOpenLane(M.lanes[lane], target); return;
     }
@@ -858,6 +993,7 @@ function phTap(e, target) {
 function phAct(b, e) {
   const a = b.dataset.act;
   if (a === 'nav') { const to = b.dataset.to, t = to === 'market' ? PH.body && PH.body.firstElementChild : phStationEl(to); PH.navHold = { to, t: performance.now() }; PH.lastScroll = performance.now(); phNavLight(to); if (to === 'market') window.scrollTo({ top: 0, behavior: 'smooth' }); else phScrollToEl(t); return; }
+  if (a === 'page') { phStripGo(+b.dataset.i); return; }
   if (a === 'find') { phOpenList('all', 0); return; }
   if (a === 'list') { phOpenList(b.dataset.filter || 'all', +(b.dataset.side || 0)); return; }
   if (a === 'pick') { const bay = PH.body && PH.body.querySelector(`[data-anchor="${b.dataset.bay}"]`); if (bay) { phScrollToEl(bay, 10); phPulseBay(bay); } return; }
@@ -916,6 +1052,45 @@ function phScrubEnd(st, open) {
   PH.loupe.classList.remove('on');
   if (open && st.scrub) phOpenStock(st.scrub, M.lanes.map(x => x.s), { lane: true, rect: M.bySym[st.scrub] ? phLaneRect(M.bySym[st.scrub], st.crest) : null });
   else phApplySel();
+}
+
+/* flow: a touch point in the flow's design coords, and the lane drawn nearest it at that minute. Over the plume the
+   lanes sit at their % on the price-like scale (the desktop's obBrushHit), so the nearest line at the finger's time
+   is the one under it; maxD (design units) bounds the search, Infinity takes the nearest whatever the distance. */
+function phFlowXY(F, cx, cy) {
+  const r = F.el.getBoundingClientRect();
+  return { xd: 66 + (cx - r.left - F.AX) / F.fx, yd: F.yO + (cy - r.top - F.padT) / F.fx };
+}
+function phFlowPick(F, xd, yd, maxD) {
+  const Gp = F.Gp; if (!M || !M.lanes || !M.lanes.length || !Gp._pctScale) return null;
+  const t = clamp(Math.round((clamp(xd, 66, 590) - 66) / 524 * NT), 0, NT);
+  let best = null, bd = maxD;
+  for (const s of M.lanes) { const p = s.pctPlume; if (!p) continue; const d = Math.abs(Gp.Q(p[t]) - yd); if (d < bd) { bd = d; best = s; } }
+  return best ? { s: best, t, x: 66 + t / NT * 524, y: Gp.Q(best.pctPlume[t]), pct: best.pctPlume[t] } : null;
+}
+/* flow scrub: press and hold on the plume (a plain swipe pages the strip), then the finger moves a time cursor; the
+   lane nearest the finger at that minute lights its whole chain and the loupe shows it, its % then and the time.
+   Release keeps it selected (a tap on it opens the sheet), so the day can be read back and forth without a sheet
+   popping up after every drag. */
+function phFlowScrub(st, e) {
+  const F = PH.flow; if (!F) return;
+  const { xd, yd } = phFlowXY(F, e.clientX, e.clientY);
+  const hit = phFlowPick(F, xd, yd, Infinity); if (!hit) return;
+  st.fscrub = hit.s.s;
+  PH.fscrub = { x: hit.x, y: hit.y, side: hit.s.side > 0 ? 1 : -1 };
+  if (!PH.sel || PH.sel.kind !== 'stock' || PH.sel.sym !== hit.s.s) { PH.sel = { kind: 'stock', sym: hit.s.s }; phApplySel(); }
+  else PH.drawOverlay(performance.now());
+  const lp = PH.loupe;
+  lp.innerHTML = `<b>${phEsc(hit.s.s)}</b><span class="pc ${hit.pct >= 0 ? 'up' : 'dn'}">${pctStr(hit.pct)}</span><span class="st">${hhmm(hit.t)}</span>`;
+  lp.classList.add('on');
+  const w = lp.offsetWidth;
+  css(lp, { left: clamp(e.clientX - w / 2, 6, window.innerWidth - w - 6), top: Math.max(phNavBottom() + 4, e.clientY - 72) });   // above the finger
+  if (typeof phFxWake === 'function') phFxWake();
+}
+function phFlowScrubEnd(st, keep) {
+  PH.loupe.classList.remove('on'); PH.fscrub = null;
+  if (keep && st.fscrub && M.bySym[st.fscrub]) phSelect({ kind: 'stock', sym: st.fscrub });   // onSelect: the reverse pulse
+  else { PH.sel = null; phApplySel(); }
 }
 
 /* ---------------- the sheet (the phone's popup = the desktop inspector) ---------------- */
@@ -1059,6 +1234,7 @@ function phJump(to) {
   else if (to === 'tile') { const T = PH.tileBy[s.s]; e = T && T.el; }
   else if (to === 'setup') { const b = PH.bays.find(o => o.s.s === s.s) || (PH.eventBay && PH.eventBay.s.s === s.s ? PH.eventBay : null); e = b && (b.TK && b.TK.el || b.el); }
   if (!e) return;
+  phStripShow(e);
   phDetent('peek');
   const top = phNavBottom(), bottom = window.innerHeight - (PH.side ? 0 : phDetentVis('peek')) - 8, mid = (top + bottom) / 2;
   const r = e.getBoundingClientRect();
@@ -1238,14 +1414,14 @@ function phOnKey(e) {
      card entrance, ring fills, % counts up, a packet punches the pill.
    - Ambient, in the phone's one rAF loop (phFrame): DOM motion is transform / opacity only (spine comet, node flares,
      packets, sweep band, reticle bounce); canvas FX (flow particles and flashes, lens fibre particles, tile growth,
-     crest burst, shimmer) are drawn at ≤30 fps and only for what is on screen; frame average > 24 ms halves the
-     particles; the loop stops while the tab is hidden and sleeps while nothing on screen moves (woken by scroll,
+     crest burst, shimmer) are drawn at ≤30 fps and only for what is on screen; drawing them taking > 8 ms on average
+     halves the particles (the time spent, not the frame gap: Low Power Mode runs rAF at 30 fps on any phone); the loop stops while the tab is hidden and sleeps while nothing on screen moves (woken by scroll,
      visibility, selection and intro events, and by a timer for the next comet / sweep); CSS loops pause in
      off-screen sections and spine nodes (class phoff). */
 const PX = {
   on: false, runs: new Set(), sprites: null, theme: '', io: null,
   paths: [], parts: [], flowOn: true, lens: {}, lensOn: { 1: true, '-1': true }, flashes: [], zc: null, rev: null,
-  last: 0, lastCv: 0, fa: 16, cut: 0, visAt: 0, shimAt: 0, selKey: null, selSet: null,
+  last: 0, lastCv: 0, wa: 0, cut: 0, visAt: 0, shimAt: 0, selKey: null, selSet: null,
   comet: { el: null, run: null, next: 0 }, sweep: { el: null, run: null, next: 0 },
   tq: [], tnext: { 1: 0, '-1': 0 }, bq: [], bnext: { 1: 0, '-1': 0 }, tapGo: 0, qw: 0, scrubPend: null,
   awake: false, wakeAt: 0, wt: 0
@@ -1352,7 +1528,14 @@ function phFxPaths() {
       let room = 40 - PX.paths.reduce((a, p) => a + p.n, 0);
       rest.forEach(s => { if (room-- > 0) add(s, 'thread', 1); });
     } finally { G = g0; }
-    PX.paths.forEach((pa, i) => { for (let k = 0; k < pa.n; k++) PX.parts.push({ pi: i, d: r() * pa.p.L, a: 0.55 + 0.45 * r() }); });
+    // alternate bullish and bearish (M.selected lists every bull first), so the cap and phGuard's halving, which cut
+    // from the end, keep both sides
+    const bySide = { 1: [], '-1': [] };
+    PX.paths.forEach((pa, i) => { for (let k = 0; k < pa.n; k++) bySide[pa.side].push({ pi: i, d: r() * pa.p.L, a: 0.55 + 0.45 * r() }); });
+    for (let k = 0; k < Math.max(bySide[1].length, bySide[-1].length); k++) {
+      if (k < bySide[1].length) PX.parts.push(bySide[1][k]);
+      if (k < bySide[-1].length) PX.parts.push(bySide[-1][k]);
+    }
     if (PX.parts.length > 40) PX.parts.length = 40;
   }
   [1, -1].forEach(side => {
@@ -1791,7 +1974,6 @@ function phFxFrame(now) {
   try {
     if (!PH.body || !S.stacked) { PX.awake = false; return false; }
     const dt = Math.min(64, now - (PX.last || now)); PX.last = now;
-    PX.fa = PX.fa * 0.95 + dt * 0.05;
     const cv = now - PX.lastCv >= 30, cdt = cv ? Math.min(100, now - (PX.lastCv || now)) : 0;
     if (cv) PX.lastCv = now;
     PX.runs.forEach(run => phRunStep(run, now, cv));
@@ -1809,6 +1991,7 @@ function phFxFrame(now) {
       flowNeed || lensNeed[1] || lensNeed[-1] || (live && PX.shimOn);
     if (cv) {
       phGuard(now);
+      const w0 = performance.now();
       if (fv && (flowNeed || PX.flowDirty)) {                          // one more draw after the last moving frame clears it
         if (PX.flowOn) PX.parts.forEach(pt => { const pa = PX.paths[pt.pi]; if (!pa) return; pt.d += pa.v * cdt / 1000; if (pt.d >= pa.p.L) pt.d -= pa.p.L; });
         PH.drawOverlay(now); PX.flowDirty = flowNeed;
@@ -1816,6 +1999,7 @@ function phFxFrame(now) {
       [1, -1].forEach(side => { const P = PX.lens[side]; if (P && P.L.el._fxv && (lensNeed[side] || P.dirty)) { phLensStep(P, side, cdt, now); P.dirty = lensNeed[side]; } });
       PX.shimOn = live && phShimmer(now);                                // the real order blocks hold still after the close
       if (PX.shimOn) need = true;
+      PX.wa = PX.wa * 0.9 + (performance.now() - w0) * 0.1;            // the canvas work of this draw, for phGuard
     }
   } catch (e) { console.warn(e); }
   const F = PH.flow;
@@ -1835,7 +2019,7 @@ function phFxVisSync() {
   sp.nodes.forEach(n => { const y = top + n.y, off = y < -60 || y > vh + 60; if (n._off !== off) { n._off = off; n.el.classList.toggle('phoff', off); } });
 }
 function phGuard(now) {
-  if (PX.fa <= 24 || now - PX.cut < 2500) return;                  // a slow phone: half the particles
+  if (PX.wa <= 8 || now - PX.cut < 2500) return;                    // a slow phone: half the particles (alternating sides)
   PX.cut = now;
   if (PX.parts.length > 8) PX.parts.length = Math.ceil(PX.parts.length / 2);
   [1, -1].forEach(s => { const P = PX.lens[s]; if (P && P.parts.length > 5) P.parts.length = Math.ceil(P.parts.length / 2); });
@@ -1960,7 +2144,7 @@ function phComet(now) {
   C.el.style.transform = `translate3d(0,${y.toFixed(1)}px,0)`;
   C.el.style.opacity = Math.min(1, f * 10, (1 - f) * 10).toFixed(3);
   sp.nodes.forEach(n => {
-    if (R.hit.has(n.key) || n.y < R.y0 - 2 || y < n.y) return;
+    if (n.hide || R.hit.has(n.key) || n.y < R.y0 - 2 || y < n.y) return;
     R.hit.add(n.key); phFlare(n.el); phCometAt(n.key, now);
   });
   if (f >= 1) { C.run = null; C.el.style.opacity = '0'; }

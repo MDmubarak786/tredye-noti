@@ -6,6 +6,9 @@
 /* the page scrolls: html must not keep overflow:hidden (it goes to the viewport and nothing would scroll) */
 html.stacked{height:auto;overflow:visible;overscroll-behavior-y:contain;-webkit-text-size-adjust:100%;text-size-adjust:100%;overflow-anchor:none}
 html.stacked body.stacked{height:auto;min-height:100%;overflow-anchor:none}
+/* the stage hides when stacked (body.stacked #stage); the built phone page must hide when it is not, or rotating a large
+   phone to landscape (which switches to the stage) leaves the phone page drawn over it */
+body:not(.stacked) #stack{display:none}
 body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
 #stack button{font:inherit;color:inherit;margin:0;-webkit-appearance:none;appearance:none;-webkit-tap-highlight-color:transparent}
 #stack button:focus{outline:none}
@@ -92,7 +95,19 @@ body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none
 #stack .phsecs .phsub{display:flex;align-items:baseline;gap:6px;margin:0 0 8px;font:700 10px/1 var(--f-ui);letter-spacing:.14em;color:var(--ink-3)}
 #stack .phsecs .phsub b{font-weight:800;color:var(--ink-2)}
 #stack .phsecs .phsub span{font-family:var(--f-num);letter-spacing:0}
-#stack .phsecs .schips{gap:6px;margin:0}
+#stack .phsecs .schips{display:grid;gap:6px;margin:0}   /* the builder sets grid-template-columns from geo.secCols */
+/* the desktop's chip look lives under #chips, which the phone's sector grid is not in: without this the chips are bare
+   <button>s (the browser's grey face, no border, no strip) */
+#stack .schips .chip{position:relative;border-radius:4px;border:1px solid rgba(26,36,51,.9);background:rgba(4,6,10,.8);box-shadow:0 0 0 2px rgba(4,6,10,.28)}
+#stack .schips .chip .r1 .cap{color:rgba(154,168,189,.66);overflow:hidden;text-overflow:ellipsis}
+#stack .schips .chip .r1 .v{font-family:var(--f-num);font-variant-numeric:tabular-nums;font-weight:500;letter-spacing:-.02em}
+#stack .schips .chip .strip{position:absolute;display:flex;gap:1px;opacity:.58}
+#stack .schips .chip .strip i{flex:1 1 0;height:100%;border-radius:1px}
+#stack .schips .chip.hot .r1 .cap{color:var(--ink-2)}
+#stack .schips .chip.hot .strip{opacity:1}
+:root[data-theme=light] #stack .schips .chip{border-color:rgba(203,211,223,.95);box-shadow:none}
+:root[data-theme=light] #stack .schips .chip .r1 .cap{color:rgba(52,64,84,.88)}
+:root[data-theme=light] #stack .schips .chip .strip{opacity:.72}
 #stack .schips .chip{display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;width:100%;height:36px;padding:7px 7px 0;opacity:1;text-align:left;cursor:pointer;transition:opacity .14s,border-color .14s,box-shadow .14s}
 #stack .schips .chip .r1{display:flex;justify-content:space-between;align-items:baseline;gap:6px;overflow:hidden;line-height:1}
 #stack .schips .chip .cap{font-size:10px;letter-spacing:.07em;white-space:nowrap}
@@ -102,7 +117,23 @@ body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none
 #stack.brush .schips .chip:not(.hot){opacity:.35}
 
 /* ---------- FLOW composite ---------- */
-#stack .phflow{position:relative;margin:0;touch-action:manipulation}
+#stack .phflow{position:relative;margin:0;touch-action:manipulation;cursor:crosshair}   /* swipes scroll / page; a hold scrubs */
+/* the strip: Flow → Contenders → Ranks, one page per swipe; its height follows the page on screen (set by the script) */
+#stack .phstripw{position:relative;margin:0 0 22px}
+#stack .phtabs{display:flex;gap:6px;margin:0 0 12px}
+#stack .phtab{flex:1 1 0;min-width:0;height:28px;padding:0 4px;border-radius:14px;border:1px solid var(--hair);background:none;font:700 10px/1 var(--f-ui);letter-spacing:.12em;color:var(--ink-3);cursor:pointer;transition:color .2s,border-color .2s,background-color .2s}
+#stack .phtab.on{color:var(--ink);border-color:rgba(232,241,255,.32);background:rgba(232,241,255,.07)}
+/* 6 px gutters each side of a page (the strip reaches 6 px into the page padding): the tiers' echo corners stand 5 px
+   outside them, and must neither be cut at their own page's edge nor show at the edge of the page beside */
+#stack .phstrip{position:relative;display:flex;margin:0 -6px;align-items:flex-start;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+#stack .phstrip::-webkit-scrollbar{display:none}
+#stack .phpg{position:relative;flex:0 0 100%;min-width:0;padding:0 6px;box-sizing:border-box;scroll-snap-align:start;scroll-snap-stop:always}
+#stack .phpg>.phsec{margin-bottom:0}
+#stack .phpgside{position:relative}
+#stack .phpgside+.phpgside{margin-top:22px}
+#stack .phpghide{opacity:0!important;visibility:hidden;pointer-events:none}
+#stack .phhd .phhint{margin-left:auto;margin-right:6px;font:700 9px/1 var(--f-ui);letter-spacing:.12em;color:var(--ink-3);font-style:normal;opacity:.75}
+:root[data-theme=light] #stack .phtab.on{color:var(--ink);border-color:rgba(15,23,42,.28);background:rgba(15,23,42,.05)}
 #stack .phfw{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none}
 #stack .phzs,#stack .phov{position:absolute;pointer-events:none}
 #stack .phov{z-index:3}
