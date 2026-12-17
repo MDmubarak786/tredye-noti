@@ -871,11 +871,14 @@ function fitLevels(TK) {
 function buildTicket(M, TK, parent, mode) {
   const s = TK.s, side = s.side, rgb = SC[side], L = s.L;
   const stack = mode === 'stack'; TK.stack = stack;
-  const big = TK.pick === 1; const w = TK.w; let h = TK.h;
+  // hero: laid out as #1 whatever the pick. slim (phone portrait, stack only): every setup the same TK.fitH tall, so a
+  // side's three fit one screen: two info rows on top (name · %, verb · ring · price), the chart, the level strip
+  const slim = stack && !!TK.slim;
+  const big = !slim && (TK.pick === 1 || !!TK.hero); const w = TK.w; let h = TK.h;
   const compact = !stack && !big && h < 118;
   const T = stack ? 1 : S.tx;
   const kk = (stack ? 1 : S.s) * S.dpr;
-  const d = el('div', `ticket ${side > 0 ? 'buy' : 'sell'} p${TK.pick}${big ? ' hero' : compact ? ' compact' : ' std'}`, parent);
+  const d = el('div', `ticket ${side > 0 ? 'buy' : 'sell'} p${TK.pick}${big ? ' hero' : compact ? ' compact' : ' std'}${slim ? ' slim' : ''}`, parent);
   d.dataset.k = s.s; if (!s._anchor) d.title = `${s.s} · Click to copy code · ⌘+Click to open Upstox`;
   const demoPick = M.buyPicks[0] || M.sellPicks[0];
   if (!stack && demoPick && s.s === demoPick.s) d.setAttribute('data-hover-demo', '1');
@@ -903,9 +906,10 @@ function buildTicket(M, TK, parent, mode) {
     infoY = pad - 1; infoH = chartH + 1;
     css(d, { left: TK.x, top: TK.y, width: w, height: h });
   } else {
-    infoX = 30; infoW = w - 42; infoY = pad; infoH = big ? 140 : 90;
-    chartX = 30; chartW = w - 42; chartY = infoY + infoH + 8; chartH = big ? 156 : 100;
-    stripTop = chartY + chartH + 10;
+    infoX = 30; infoW = w - 42; infoY = slim ? 8 : pad; infoH = big ? 140 : slim ? 62 : 90;
+    chartX = 30; chartW = w - 42; chartY = infoY + infoH + (slim ? 4 : 8);
+    chartH = big ? 156 : slim ? Math.max(48, TK.fitH - chartY - 8 - stripH - 8) : 100;   // slim: the chart takes what is left
+    stripTop = chartY + chartH + (slim ? 8 : 10);
     css(d, { position: 'relative', width: '100%', height: stripTop + 40 });
   }
   if (ls) css(ls, { top: stripTop });
@@ -927,6 +931,9 @@ function buildTicket(M, TK, parent, mode) {
     html += `<div class="rowb">${pill}${ring}${pips}</div>`;
     html += `<div class="rowc"><div class="pc hero-pc" data-v="${s.c}" style="font-size:${stack ? 44 : 48}px">${pctStr(s.c)}</div></div>`;
     html += `<div class="rowd"><span class="ltp" style="font-size:${13 * T}px">₹${inr(s.l)}</span><span class="pts" style="font-size:${12 * T}px">${ptsStr(s.pts)}</span><span class="pctl" style="font-size:${((stack || S.stacked) ? 10 : Math.max(8.5 * T, 9 * inv)).toFixed(2)}px">P${(s.p * 100).toFixed(1)}</span></div>`;
+  } else if (slim) {
+    html += `<div class="rowa">${mg}<div class="tkr" style="font-size:20px">${s.s}</div><div class="pc" data-v="${s.c}" style="font-size:24px">${pctStr(s.c)}</div></div>`;
+    html += `<div class="rowb">${pill}${ring}<div class="lp2"><div class="ltp" style="font-size:12.5px">₹${inr(s.l)}</div><div class="pts" style="font-size:11px">${ptsStr(s.pts)}</div></div></div>`;
   } else if (!compact) {
     html += `<div class="rowa">${mg}<div class="tkr" style="font-size:22px">${s.s}</div></div>`;
     html += `<div class="rowb">${pill}${ring}${pips}</div>`;
@@ -958,7 +965,12 @@ function buildTicket(M, TK, parent, mode) {
       `<i class="tk" style="left:calc(${pos(L.E)}% - 1px);width:2px;top:-3px;bottom:-3px;background:#fff;box-shadow:0 0 6px #fff"></i><i class="tk" style="left:${pos(L.T1)}%;width:1px;top:-2px;bottom:-2px;background:rgba(255,255,255,.85)"></i>`;
   }
   fitLevels(TK);
-  if (stack) { const bl = d.querySelector('.plan, .lvlstrip'); h = stripTop + bl.offsetHeight + 14; TK.h = h; d.style.height = h + 'px'; }
+  if (stack) {
+    const bl = d.querySelector('.plan, .lvlstrip');
+    if (slim) { h = TK.fitH; css(bl, { top: Math.min(stripTop, h - 8 - bl.offsetHeight) }); }   // exactly fitH: a strip fitted to two rows sits up over the chart's foot
+    else h = stripTop + bl.offsetHeight + 14;
+    TK.h = h; d.style.height = h + 'px';
+  }
   // depth rail
   const { cv: rc, ctx: rx } = localCanvas(d, 20, h, kk, 'rail'); css(rc, { position: 'absolute', left: 3, top: 0 });
   drawRail(rx, s, 20, h, chart.g, chartY, chartY + chartH);
@@ -978,6 +990,11 @@ function fitTicket(TK) {
   info.querySelectorAll('.rowa,.rowb,.rowc,.rowd').forEach(row => {
     const nm0 = row.querySelector('.nm');
     if (!over(row) && !(nm0 && nm0.scrollWidth > nm0.clientWidth + 0.5)) return;
+    if (d.classList.contains('slim')) {                              // name · %, then verb · ring · price
+      if (row.classList.contains('rowa')) { shrink(row, q(row, '.pc'), 18); shrink(row, q(row, '.tkr'), 14); }
+      else { shrink(row, q(row, '.ltp,.pts'), TKF.hard); hide(row, '.pts'); if (over(row)) { const p = row.querySelector('.pill'); if (p) p.textContent = p.textContent.startsWith('BULL') ? 'BULL' : 'BEAR'; } }
+      return;
+    }
     if (row.classList.contains('rowa')) {
       const nm = row.querySelector('.nm');
       if (nm) { const nOver = () => nm.scrollWidth > nm.clientWidth + 0.5; let g = 20; while (nOver() && fs(nm) > 9 / sc && g--) nm.style.fontSize = Math.max(9 / sc, fs(nm) - 0.5) + 'px'; if (nOver()) nm.querySelector('.nms').style.display = 'none'; }

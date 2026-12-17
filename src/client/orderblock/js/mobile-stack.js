@@ -20,7 +20,9 @@
    - PH.flow: the flow composite {el, fx, AX, padT, yO, Gp, cv:{walls, axis, plume, ladder, spine, over}, octx,
      X(x), Y(y) design → css px, lane(k) → css y, node:{beacon, now, gate}, cnt:{all, gate}, motes, nowline, nowglow}.
      PH.drawOverlay(now) redraws the brush chain on cv.over (the static chain; call it per frame for marching dashes).
-   - PH.lens[1|-1]: the lens bands {el, cv, ctx, w, h, slitY, rimY, notch:{sym→x}, land:{sym→x}, draw(hiSet)}.
+   - PH.lens[1|-1]: the lens bands {el, cv, ctx, w, h, slitY, rimY, notch:{sym→x}, land:{sym→x}, draw(hiSet)}, all in
+     lens space (x across the slit, y slit → rim); rot: lens space is turned a quarter (slit on the left, rim on the
+     right: L.tf(ctx, k) sets it, bw × bh is the box).
    - PH.tiers: [{side, key, el, rows:[{el, h}], tiles:[T]}]; PH.tiles: every phone tile T (tile objects of buildTile,
      with T.el / T.cv / T.rd), PH.tileBy[sym].
    - PH.bays: [{side, pick, s, el, tile:T, bridge, ret, TK}] (TK.el = the card); PH.eventBay the same for the event.
@@ -417,7 +419,10 @@ function phBuildBranch(B, side) {
   phSideVars(rec.el, side);
   const nCont = m.selected.filter(s => s.side === side).length;
   phHead(rec.el, 'hd:' + sd, `<b>${PH_TRI[side]}${side > 0 ? 'BULLISH' : 'BEARISH'}</b><span>${nCont} CONTENDERS</span>`, side > 0 ? 'up' : 'dn');
-  const lensBox = el('div', 'phlens', rec.el); lensBox.dataset.anchor = 'lens:' + sd; css(lensBox, { height: geo.lensH });
+  // the band turned a quarter, like the strip it sits in: the gate's slit upright on the left, fanning right to the
+  // rim that faces the ranks page; tall enough for one notch per contender
+  const nAll = m.selected.filter(s => s.side === side).length, lensBH = geo.short ? 176 : clamp(nAll * 13 + 40, 200, 300);
+  const lensBox = el('div', 'phlens rot', rec.el); lensBox.dataset.anchor = 'lens:' + sd; css(lensBox, { height: lensBH });
   const tiersEl = el('div', 'phtiers', rec.el);
   const land = {};
   const all = m.selected.filter(s => s.side === side && !s.event);
@@ -451,21 +456,33 @@ function phBuildBranch(B, side) {
     Ts.forEach(T => { if (T.plate) finishTile(T); if (T.cv) T.cv.style.opacity = COLDIM[key]; T.built = true; B.tiles.push(T); B.tileBy[T.s.s] = T; });
     B.tiers.push({ side, key, el: tier, rows, tiles: Ts });
   });
-  // picks land mid-rim (their tiles are in the setup bays below); the event lands at the right end
-  (side > 0 ? m.buyPicks : m.sellPicks).forEach(s => { land[s.s] = W / 2 + (s.pick - 2) * 18; });
-  m.selected.filter(s => s.side === side && s.event).forEach(s => { land[s.s] = W - 14; });
-  B.lens[side] = phLens(lensBox, side, W, geo.lensH, land, m);
+  // the rim (lens x = the box's height) in rank order top → bottom, a gap between the groups the pages show: the
+  // setups (#1–#3), then the tiers 04–07, 08–12, 13–20; the event last
+  {
+    const grp = s => s.event ? 4 : s.pick ? 0 : ({ c2: 1, c3: 2, c4: 3 })[['c2', 'c3', 'c4'].find(k => mos[k].includes(s))] || 3;
+    const order = m.selected.filter(s => s.side === side).sort((a, b) => (grp(a) - grp(b)) || (a.rank - b.rank));
+    const gaps = new Set(order.map(grp)).size - 1, pad = 12, gapW = 10;
+    const step = Math.max(1, (lensBH - 2 * pad - gaps * gapW) / Math.max(1, order.length - 1));
+    let x = pad, g0 = order.length ? grp(order[0]) : 0;
+    Object.keys(land).forEach(k => delete land[k]);
+    order.forEach(s => { const g = grp(s); if (g !== g0) { x += gapW; g0 = g; } land[s.s] = x; x += step; });
+  }
+  B.lens[side] = phLens(lensBox, side, W, lensBH, land, m, true);
   rec.lens = B.lens[side];
 }
 /* the lens band: a slit fed by the gate window (one notch per contender, rank order), a cone widening to the tiers,
    one fibre per contender to its own tile's x on the rim, the rim's landing glow */
-function phLens(box, side, W, H, land, m) {
-  const { cv, ctx } = localCanvas(box, W, H, S.dpr, 'phlenscv');
+function phLens(box, side, BW, BH, land, m, rot) {
+  const { cv, ctx } = localCanvas(box, BW, BH, S.dpr, 'phlenscv');
+  const W = rot ? BH : BW, H = rot ? BW : BH;                       // lens space
   const list = m.selected.filter(s => s.side === side).sort((a, b) => (a.event - b.event) || (a.rank - b.rank));
   const n = Math.max(1, list.length), slitW = Math.min(W * 0.62, n * 12), sx0 = (W - slitW) / 2;
   const slitY = 9, rimY = H - 2, notch = {};
   list.forEach((s, i) => { notch[s.s] = sx0 + (i + 0.5) * slitW / n; });
-  const L = { el: box, cv, ctx, w: W, h: H, side, slitY, rimY, sx0, sx1: sx0 + slitW, notch, land, list };
+  const L = { el: box, cv, ctx, w: W, h: H, bw: BW, bh: BH, rot: !!rot, side, slitY, rimY, sx0, sx1: sx0 + slitW, notch, land, list };
+  L.tf = (c, k) => rot ? c.setTransform(0, k, k, 0, 0, 0) : c.setTransform(k, 0, 0, k, 0, 0);   // lens space → device px
+  L.clip = px => rot ? `inset(0 ${px} 0 0)` : `inset(0 0 ${px} 0)`;                              // hide the rim side
+  L.nodeY = rot ? sx0 + slitW / 2 : slitY;                                                       // the slit's middle, box y
   L.draw = hi => phLensDraw(L, hi);
   L.draw(null);
   return L;
@@ -473,7 +490,7 @@ function phLens(box, side, W, H, land, m) {
 function phLensDraw(L, hi) {
   const { ctx, w, h, side, slitY, rimY, sx0, sx1 } = L, rgb = SC[side], hot = SCHOT[side], k = S.dpr;
   const dim = hi && hi.size ? 0.35 : 1;                  // a selection: everything but its own fibre steps back
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, L.cv.width, L.cv.height); ctx.setTransform(k, 0, 0, k, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, L.cv.width, L.cv.height); L.tf(ctx, k);
   ctx.globalAlpha = dim;
   const edge = (a, b) => [[a, slitY], [a, slitY + (rimY - slitY) * .55], [b, rimY - (rimY - slitY) * .5], [b, rimY]];
   const le = edge(sx0, 0), re = edge(sx1, w);
@@ -544,18 +561,20 @@ function phBay(B, parent, s, side, pick, tk) {
     buildTile(m, T, dock, 'stack');
     ret = el('div', 'ret', dock, '<i></i><i></i><i></i><i></i>'); css(ret, { left: -5, top: -5, width: W + 10, height: T.h + 10 });
     br = phSideVars(el('div', 'bridge phbridge', bay), side); br.dataset.k = s.s;
-    TK = { s, w: W, h: 0, side, pick };
+    // every setup card the same: slim, sized so a side's three (with the tabs and its head) fit one screen
+    const fitH = clamp(Math.floor((window.innerHeight - (PH.navH || 46) - 40 - 34 - 2 * 12 - 6) / 3), 160, 250);   // nav, tabs, head, two gaps, 6 spare
+    TK = { s, w: W, h: 0, side, pick, slim: true, fitH };
     buildTicket(m, TK, bay, 'stack'); fitTicket(TK);
   } else {
     // the literal desktop row: tile 166 | bridge 28 | the card in stage mode, desktop heights
-    const h = side > 0 ? [tk.h1, tk.h2, tk.h3][pick - 1] : [tk.h1b, tk.h2b, tk.h3b][pick - 1];
+    const h = side > 0 ? tk.h1 : tk.h1b;                             // every setup card the same: the #1 height
     const dock = el('div', 'phdock', bay); css(dock, { width: 166, height: h });
     T = { s, key: 'c1', w: 166, h, side, pick };
     buildTile(m, T, dock, 'stack');
     ret = el('div', 'ret', dock, '<i></i><i></i><i></i><i></i>'); css(ret, { left: -5, top: -5, width: 176, height: h + 10 });
     const bc = el('div', 'phbrc', bay); br = phSideVars(el('div', 'bridge phbridge h', bc), side); br.dataset.k = s.s;
     const cc = el('div', 'phcard', bay);
-    TK = { s, x: 0, y: 0, w: W - 194, h, side, pick };
+    TK = { s, x: 0, y: 0, w: W, h, side, pick, hero: true };                     // the whole row: the setups page shows the card alone
     buildTicket(m, TK, cc, 'stage'); fitTicket(TK);
   }
   T.built = true; T.ret = ret;
@@ -578,7 +597,7 @@ function phBuildEvent(B) {
   const bc = B.wide ? el('div', 'phbrc', bay) : bay;
   const br = phSideVars(el('div', 'bridge phbridge' + (B.wide ? ' h' : ''), bc), -1, true); br.dataset.k = s.s;
   const cc = B.wide ? el('div', 'phcard', bay) : bay;
-  const TK = { s, w: B.wide ? W - 194 : W, h: 54 };
+  const TK = { s, w: W, h: 54 };
   buildAnomaly(m, TK, cc, 'stack');
   T.built = true; B.tiles.push(T); B.tileBy[s.s] = T;
   B.eventBay = { side: -1, s, el: bay, tile: T, bridge: br, TK };
@@ -595,7 +614,7 @@ function phBuildEvent(B) {
     const bc2 = B.wide ? el('div', 'phbrc', bay2) : bay2;
     const br2 = phSideVars(el('div', 'bridge phbridge' + (B.wide ? ' h' : ''), bc2), -1, true); br2.dataset.k = s2.s;
     const cc2 = B.wide ? el('div', 'phcard', bay2) : bay2;
-    buildAnomaly(m, { s: s2, w: B.wide ? W - 194 : W, h: 54 }, cc2, 'stack');
+    buildAnomaly(m, { s: s2, w: W, h: 54 }, cc2, 'stack');
     T2.built = true; B.tiles.push(T2); B.tileBy[s2.s] = T2;
   });
 }
@@ -604,12 +623,13 @@ function phBuildFoot(B) {
   B.spine = el('div', 'sspine phspine', B.body);
 }
 
-/* ---------------- the strip: Flow → Contenders → Ranks side by side (the desktop's left → right pipeline) ----------------
-   Built from the finished sections: the flow section, each branch's head + lens band, each branch's tiers move into
-   three pages of a horizontal scroll-snap strip (bullish above bearish on each); the setups stay below it. Intros
+/* ---------------- the strip: Flow → Contenders → Ranks → Setups side by side (the desktop's left → right pipeline) ----
+   Built from the finished sections: the flow section, each branch's head + lens band, each branch's tiers, each
+   branch's setups head + bays (and the event section last) move into four pages of a horizontal scroll-snap strip,
+   bullish above bearish on each; the branch sections are left empty (kept: their records drive the lens intro). Intros
    watch their own elements (the lens, each tier), so they play when their page comes into view. The strip's height
    follows the page on screen (interpolated while swiping) and the spine's nodes follow it (phSpineReflow). */
-const PH_PAGES = [['flow', 'FLOW'], ['cont', 'CONTENDERS'], ['ranks', 'RANKS']];
+const PH_PAGES = [['flow', 'FLOW'], ['cont', 'CONTENDERS'], ['ranks', 'RANKS'], ['setups', 'SETUPS']];
 function phBuildStrip(B) {
   const flowRec = B.secs.find(r => r.key === 'flow'); if (!flowRec) return;
   const wrap = el('div', 'phstripw'); flowRec.el.before(wrap);
@@ -626,7 +646,12 @@ function phBuildStrip(B) {
     const r = phSideVars(el('div', 'phpgside', pages[2]), side); r.dataset.station = sd;
     phHead(r, `hd:${sd}:ranks`, `<b>${PH_TRI[side]}${side > 0 ? 'BULLISH' : 'BEARISH'}</b><span>RANKS ${phRankSpan(B.M, side)}</span>`, side > 0 ? 'up' : 'dn');
     if (tiers) r.appendChild(tiers);
+    const st = phSideVars(el('div', 'phpgside', pages[3]), side); st.dataset.station = sd;
+    if (rec.setHead) st.appendChild(rec.setHead);
+    B.bays.filter(b => b.side === side).forEach(b => st.appendChild(b.el));
+    rec.el.classList.add('phhollow');                                // nothing left in it
   });
+  const ev = B.secs.find(r => r.key === 'event'); if (ev) { const e = el('div', 'phpgside', pages[3]); e.dataset.station = 'bear'; e.appendChild(ev.el); }
   B.strip = { wrap, tabs, strip, pages };
 }
 function phRankSpan(m, side) {
@@ -703,12 +728,13 @@ function phSpineLayout() {
   [1, -1].forEach(side => {
     const sd = phSd(side), L = PH.lens[side], hs = body.querySelector(`[data-anchor="hd:${sd}:setups"]`);
     const nC = M.selected.filter(s => s.side === side).length, nP = (side > 0 ? M.buyPicks : M.sellPicks).length;
-    if (L) add('lens:' + sd, () => yOf(L.el) + L.slitY, 'st lens ' + (side > 0 ? 'up' : 'dn'), nC, { filter: 'contenders', side: String(side) }, phPageOf(L.el));
-    if (hs) add(sd + ':setups', () => mid(hs), 'st set ' + (side > 0 ? 'up' : 'dn'), nP, { filter: 'setups', side: String(side) });
+    if (L) add('lens:' + sd, () => yOf(L.el) + L.nodeY, 'st lens ' + (side > 0 ? 'up' : 'dn'), nC, { filter: 'contenders', side: String(side) }, phPageOf(L.el));
+    if (hs) add(sd + ':setups', () => mid(hs), 'st set ' + (side > 0 ? 'up' : 'dn'), nP, { filter: 'setups', side: String(side) }, phPageOf(hs));
   });
-  const ev = body.querySelector('[data-anchor="hd:event"]'); if (ev) add('event', () => mid(ev), 'st ev');
+  const ev = body.querySelector('[data-anchor="hd:event"]'); if (ev) add('event', () => mid(ev), 'st ev', null, null, phPageOf(ev));
   const last = PH.bays.length ? PH.bays[PH.bays.length - 1].el : null, endEl = PH.eventBay ? PH.eventBay.el : last;
-  PH.spine = { el: sp, top: 0, bottom: 0, nodes, end: () => endEl ? yOf(endEl) + endEl.offsetHeight : body.offsetHeight };
+  const end = () => { const e = endEl && !phOffPage(endEl) ? endEl : PH.strip ? PH.strip.wrap : endEl; return e ? yOf(e) + e.offsetHeight : body.offsetHeight; };
+  PH.spine = { el: sp, top: 0, bottom: 0, nodes, end };
   phSpineReflow();
 }
 /* the nodes and the spine's run, placed for the layout now: on build, and whenever the strip's height or page changes */
@@ -757,7 +783,7 @@ function phNavActive() {
   if (PH.navHold) { if (performance.now() - PH.lastScroll < 160 && performance.now() - PH.navHold.t < 2500) { phNavLight(PH.navHold.to); return; } PH.navHold = null; }
   const line = phNavBottom() + window.innerHeight * 0.35;
   let act = 'market';
-  if (window.scrollY >= 4) PH.body.querySelectorAll('[data-station]').forEach(e => { if (!phOffPage(e) && e.getBoundingClientRect().top <= line) act = e.dataset.station; });
+  if (window.scrollY >= 4) PH.body.querySelectorAll('[data-station]').forEach(e => { if (e.offsetHeight && !phOffPage(e) && e.getBoundingClientRect().top <= line) act = e.dataset.station; });   // (an emptied section has no box)
   phNavLight(act);
 }
 function phObserveNav() { phNavActive(); }
@@ -1231,8 +1257,8 @@ function phJump(to) {
   const s = M.bySym[PH.sh.sym]; if (!s) return;
   let e = null, y = null;
   if (to === 'flow' && PH.flow) { e = PH.flow.el; y = PH.flow.lane(s.lane); }
-  else if (to === 'tile') { const T = PH.tileBy[s.s]; e = T && T.el; }
-  else if (to === 'setup') { const b = PH.bays.find(o => o.s.s === s.s) || (PH.eventBay && PH.eventBay.s.s === s.s ? PH.eventBay : null); e = b && (b.TK && b.TK.el || b.el); }
+  else if (to === 'tile') { const T = PH.tileBy[s.s]; e = T && T.el && T.el.offsetParent ? T.el : null; if (!e) to = 'setup'; }
+  if (!e && to === 'setup') { const b = PH.bays.find(o => o.s.s === s.s) || (PH.eventBay && PH.eventBay.s.s === s.s ? PH.eventBay : null); e = b && (b.TK && b.TK.el || b.el); }
   if (!e) return;
   phStripShow(e);
   phDetent('peek');
@@ -1553,7 +1579,7 @@ function phFxLayers() {
   PX.comet.el = el('div', 'phcomet', PH.body, '<i></i><b></b>');
   if (!PX.sweep.el || !PX.sweep.el.isConnected) PX.sweep.el = el('div', 'phsweep', PH.root);
   PX.sweep.el.style.opacity = '0';
-  [1, -1].forEach(side => { const L = PH.lens[side]; if (L) L.fx = localCanvas(L.el, L.w, L.h, S.dpr, 'phlensfx'); });
+  [1, -1].forEach(side => { const L = PH.lens[side]; if (L) L.fx = localCanvas(L.el, L.bw, L.bh, S.dpr, 'phlensfx'); });
   const F = PH.flow;
   if (F) { F.scan = el('div', 'phscan', F.el); css(F.scan, { left: F.X(66), top: F.Y(F.Gp.T0 - 8), height: (F.Gp.T1 - F.Gp.T0 + 16) * F.fx }); }
 }
@@ -1607,7 +1633,7 @@ const PX_PREP = {
   },
   branch(sec) {
     const L = sec.lens; if (!L) return;
-    L.el.classList.add('phpre'); L.cv.style.clipPath = 'inset(0 0 100% 0)'; PX.lensOn[sec.side] = false;
+    L.el.classList.add('phpre'); L.cv.style.clipPath = L.clip('100%'); PX.lensOn[sec.side] = false;
     phWait('lens:' + phSd(sec.side));
   },
   bay(sec) { phPrepBay(sec.bay); if (sec.pick === 1) phWait(phSd(sec.side) + ':setups'); },
@@ -1864,10 +1890,10 @@ PH.intro.branch = sec => {
   const P = PX.lens[side], slitB = L.h - (L.slitY + 7);
   phRun(sec.key, 820, (at, tw) => {
     at(0, () => {                                                   // the slit lights
-      L.cv.style.clipPath = `inset(0 0 ${slitB.toFixed(1)}px 0)`; phPopNode('lens:' + phSd(side));
+      L.cv.style.clipPath = L.clip(slitB.toFixed(1) + 'px'); phPopNode('lens:' + phSd(side));
       if (P) P.fl.push({ slit: true, t0: performance.now(), dur: 460, a: 1 });
     });
-    tw(90, 520, f => { L.cv.style.clipPath = `inset(0 0 ${(slitB * (1 - f)).toFixed(1)}px 0)`; }, PX_O3);   // the fibre front sweeps to the rim
+    tw(90, 520, f => { L.cv.style.clipPath = L.clip((slitB * (1 - f)).toFixed(1) + 'px'); }, PX_O3);   // the fibre front sweeps to the rim
     at(560, () => {                                                 // and lands
       if (P) P.paths.forEach((pa, i) => { const e = pa.p.pts[pa.p.pts.length - 1]; P.fl.push({ x: e[0], y: e[1], r: pa.s.pick ? 9 : 6, rgb: pa.s.event ? '255,176,32' : SC[side], t0: performance.now() + i * 8, dur: 280, a: 0.8 }); });
     });
@@ -2086,7 +2112,7 @@ PH.onSelect.push(h => {
 function phLensStep(P, side, dt, now) {
   const L = P.L, o = L.fx, sp = PX.sprites; if (!o || !sp || !o.cv.isConnected) return;
   const ctx = o.ctx, k = S.dpr, hot = phHot(), rgb = SC[side];
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, o.cv.width, o.cv.height); ctx.setTransform(k, 0, 0, k, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, o.cv.width, o.cv.height); L.tf(ctx, k);
   ctx.globalCompositeOperation = 'lighter';
   if (PX.lensOn[side]) P.parts.forEach(pt => {
     const pa = P.paths[pt.pi]; if (!pa) return;
@@ -2169,7 +2195,7 @@ function phSweep(now) {
   W.el.style.transform = `translate3d(0,${y.toFixed(1)}px,0)`;
   W.el.style.opacity = (PH.sh.open ? 0 : Math.min(1, f * 6, (1 - f) * 6)).toFixed(3);
   PH.bays.forEach(b => {
-    if (!b.ret || R.hit.has(b.s.s) || b.el.classList.contains('phpre')) return;
+    if (!b.ret || R.hit.has(b.s.s) || b.el.classList.contains('phpre') || phOffPage(b.el)) return;
     const r = b.ret.getBoundingClientRect(); if (r.bottom < R.top || r.top > R.bot) return;
     if (y < r.top + r.height / 2) return;
     R.hit.add(b.s.s);

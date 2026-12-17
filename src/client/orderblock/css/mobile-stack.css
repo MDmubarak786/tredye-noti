@@ -121,7 +121,7 @@ body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none
 /* the strip: Flow → Contenders → Ranks, one page per swipe; its height follows the page on screen (set by the script) */
 #stack .phstripw{position:relative;margin:0 0 22px}
 #stack .phtabs{display:flex;gap:6px;margin:0 0 12px}
-#stack .phtab{flex:1 1 0;min-width:0;height:28px;padding:0 4px;border-radius:14px;border:1px solid var(--hair);background:none;font:700 10px/1 var(--f-ui);letter-spacing:.12em;color:var(--ink-3);cursor:pointer;transition:color .2s,border-color .2s,background-color .2s}
+#stack .phtab{flex:1 1 auto;min-width:0;height:28px;padding:0 8px;border-radius:14px;border:1px solid var(--hair);background:none;font:700 10px/1 var(--f-ui);letter-spacing:.08em;white-space:nowrap;overflow:hidden;text-overflow:clip;color:var(--ink-3);cursor:pointer;transition:color .2s,border-color .2s,background-color .2s}
 #stack .phtab.on{color:var(--ink);border-color:rgba(232,241,255,.32);background:rgba(232,241,255,.07)}
 /* 6 px gutters each side of a page (the strip reaches 6 px into the page padding): the tiers' echo corners stand 5 px
    outside them, and must neither be cut at their own page's edge nor show at the edge of the page beside */
@@ -131,6 +131,18 @@ body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none
 #stack .phpg>.phsec{margin-bottom:0}
 #stack .phpgside{position:relative}
 #stack .phpgside+.phpgside{margin-top:22px}
+#stack .phpg>.phpgside:first-child>.phhd:first-child{margin-top:0}   /* the tabs already part a page from what is above */
+#stack .phsec.phhollow{display:none}   /* a branch section whose parts all moved into the strip */
+/* the setups page shows each setup's card alone: its tile (already on the ranks page's way in), the reticle and the
+   bridge would put the same stock on screen twice */
+#stack .phpg .phbay>.phdock,#stack .phpg .phbay>.phbridge,#stack .phpg .phbay>.phbrc{display:none}
+#stack .phpg[data-pg=setups] .phbay:not(.row){margin-bottom:12px}   /* portrait: a side's three slim cards on one screen */
+#stack .ticket.slim .info{justify-content:flex-start;gap:6px}
+#stack .ticket.slim .rowa,#stack .ticket.slim .rowb{display:flex;align-items:center;min-width:0}
+#stack .ticket.slim .rowa .tkr{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#stack .ticket.slim .rowa .pc{margin-left:auto;line-height:1;letter-spacing:-.04em;white-space:nowrap}
+#stack .ticket.slim .rowb .lp2{margin-left:auto;display:flex;flex-direction:row;align-items:baseline;gap:6px;white-space:nowrap}
+#stack .phpg .phbay.row .phcard>.ticket{position:relative;left:auto!important;top:auto!important}   /* with the tile gone the card sets the row's height */
 #stack .phpghide{opacity:0!important;visibility:hidden;pointer-events:none}
 #stack .phhd .phhint{margin-left:auto;margin-right:6px;font:700 9px/1 var(--f-ui);letter-spacing:.12em;color:var(--ink-3);font-style:normal;opacity:.75}
 :root[data-theme=light] #stack .phtab.on{color:var(--ink);border-color:rgba(15,23,42,.28);background:rgba(15,23,42,.05)}
@@ -193,6 +205,7 @@ body.stacked #stack{max-width:none;margin:0;padding:0;-webkit-touch-callout:none
 #stack .phbridge.h{width:28px;height:20px;margin:0;border:0;border-top:1px solid rgba(var(--sc),.8);border-bottom:1px solid rgba(var(--sc),.8);
   background:linear-gradient(90deg,rgba(var(--sc),.55),rgba(var(--sc),.25));transform-origin:0 50%}
 #stack .phcard{flex:1 1 auto;min-width:0}
+#stack .phbay.row .phcard{position:relative;align-self:stretch}   /* the stage-mode card is absolute: it sits in its own column, not over the tile */
 #stack .phbay.row .ticket .k{font-size:max(10px,var(--lfs))}   /* the row card's level keys never under the phone floor, even when a strip is squeezed */
 #stack .phbay.ev .anom{margin:0}
 #stack .phbay.phping::after{content:"";position:absolute;left:-6px;right:-6px;top:-6px;bottom:-6px;border-radius:12px;border:1px solid rgba(var(--sc),.9);box-shadow:0 0 18px rgba(var(--sc),.4);pointer-events:none;animation:phping 1.2s ease-out forwards}
