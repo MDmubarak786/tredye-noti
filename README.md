@@ -67,7 +67,7 @@ Then open **http://localhost:4600** in your browser.
 | `npm start` | Start the live service & dashboard (`node --env-file-if-exists=.env src/index.js`) |
 | `npm run dev` | Same as `npm start` for local development |
 | `npm run dry-run` | Print a single CLI summary of top setups & alerts and exit (`--dry-run`) |
-| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, backtest cache, stock-list fallback, settings, live-feed connection — 114 tests) |
+| `npm test` | Run the test suite (`test/*.test.js`: engine, fixes, order-block backtest and rules, live path, OI build-up, feed health, rule trend, preview capture, .env writes, Zerodha MCP, Zerodha rate gate, backtest cache, stock-list fallback, settings, live-feed connection — 121 tests) |
 | `npm run backtest:ob` | Backtest order-block retests on Upstox 3-minute history (`--days 90`, `--offline`); a rerun fetches only the days after the cache ends; see [docs/ORDER_BLOCK_BACKTEST.md](docs/ORDER_BLOCK_BACKTEST.md) |
 | `npm run backtest:trend` | Rebuild the week-by-week rule charts on `/edge` (`data/ob-rule-trend.json`); the server also does this after each close |
 | `npm run preview` | Re-capture the README preview from the running dashboard (`docs/demo.gif`, `preview-dark.jpg`, `preview-light.jpg`, `preview-edge.jpg`). Needs the service up, `ffmpeg`, and a Chromium (`CHROME_PATH`, Playwright's cached Chromium, or Google Chrome); about 2 minutes. `--url`, `--out`, `--keep` (keep the raw PNG slides) |
@@ -112,6 +112,8 @@ Instead of Upstox, you can connect via Zerodha's **Kite Model Context Protocol (
 2. Keep the default Streamable HTTP URL (`https://mcp.kite.trade/mcp`) or configure `sse` / local `stdio` (`ZERODHA_MCP_COMMAND` + `ZERODHA_MCP_ARGS`).
 3. Click **Login via Kite MCP** to authorize in your Zerodha browser session (or paste a Bearer token), then click **Verify & Activate MCP** (or set `MARKET_DATA_PROVIDER=zerodha_mcp` in `.env`).
 4. For historical backtests with Zerodha MCP, pass `--provider zerodha-mcp` to `npm run backtest:ob`.
+
+**Rate limits** (`src/zerodha/rate-gate.js`): Kite allows each user 1 quote request a second, 3 historical-candle requests a second and 10 of anything else, counted per second, so a burst trips HTTP 429 even when the average is lower. The quote poll, 1-minute tape backfill, chart candles and futures OI history all call Kite on their own timers, so every call now takes a slot from one gate first: quotes ≥ 1.1 s apart, candles ≥ 0.4 s, the rest ≥ 0.12 s, whichever loop asks. Each kind waits only on its own kind, so a 224-stock backfill never delays prices. A 429 pauses only its own kind — for `Retry-After` when sent, else 5 s, 15 s, 30 s, 60 s, then 2 min while they continue — and a success resets the steps. Kite's 429 also counts when it arrives inside the MCP reply (`Too many requests`). `/api/zerodha/status` shows any pause in `rateLimitedUntil` (`quote` / `historical` / `other`).
 
 ### 2. Tredye Session (`.env`, optional)
 Not needed with Upstox or Zerodha connected (see above). To use Tredye's own list, copy `.env.example` to `.env` and set `TREDYE_EMAIL` + `TREDYE_PASSWORD` (or `TREDYE_COOKIE` from Chrome DevTools `Network` → `/api/orderflow` → `Cookie`).

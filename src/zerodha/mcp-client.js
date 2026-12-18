@@ -8,6 +8,7 @@ const { getMarketStatus } = require('../market/hours');
 const { decodeJwtClaims, isJwtExpired, normalizeBearerToken } = require('../upstox/jwt');
 const { IST_OFFSET_MS, istDateStr, computeOrderBookStats } = require('../market/quote-utils');
 const { McpTransportClient, extractFirstUrl, isAuthErrorText } = require('./mcp-transport');
+const { RateGate, classifyToolCall, isRateLimitText } = require('./rate-gate');
 
 const DEFAULT_MCP_URL = 'https://mcp.kite.trade/mcp';
 const KITE_INSTRUMENTS_NSE_URL = 'https://api.kite.trade/instruments/NSE';
@@ -187,7 +188,8 @@ class ZerodhaMcpClient {
     this.lastTickAt = 0;
     this.lastError = null;
     this.marketStatus = null;
-    this.rateLimitedUntil = 0;
+    // every Kite call goes through one gate, spaced per kind of request (see rate-gate.js)
+    this.rateGate = options.rateGate || new RateGate(options.rateGaps ? { gapsMs: options.rateGaps } : {});
     this.candleCache = new Map();
     this.candleInFlight = new Map();
 
@@ -425,6 +427,12 @@ class ZerodhaMcpClient {
       loginUrl: this.loginUrl || '',
       feedMode: 'mcp_poll',
       pollIntervalMs: this.pollIntervalMs,
+      // when each kind of Kite request may go again after a 429 (null: not paused)
+      rateLimitedUntil: {
+        quote: this.rateGate.blockedUntil('quote') || null,
+        historical: this.rateGate.blockedUntil('historical') || null,
+        other: this.rateGate.blockedUntil('other') || null,
+      },
       tools: typeof this.transport?.getToolNames === 'function' ? this.transport.getToolNames() : [],
       user: this.userProfile
         ? {
@@ -696,13 +704,21 @@ class ZerodhaMcpClient {
     return { authMode: 'mcp_tool', loginUrl: fallbackUrl };
   }
 
+  /** When the latest 429 pause over all kinds of request ends (0 when none is paused). */
+  get rateLimitedUntil() {
+    return this.rateGate.latestBlock();
+  }
+
   async _callTool(candidates, argsOrBuilder) {
-    if (this.rateLimitedUntil && Date.now() < this.rateLimitedUntil) {
+    const kind = classifyToolCall(candidates, argsOrBuilder);
+    if (!(await this.rateGate.acquire(kind))) {
+      const until = this.rateGate.blockedUntil(kind);
       const err = new Error(
-        `Zerodha MCP rate limit: backing off until ${new Date(this.rateLimitedUntil).toISOString()}`
+        `Zerodha MCP rate limit (${kind}): backing off until ${new Date(until).toISOString()}`
       );
       err.status = 429;
       err.backoff = true;
+      err.rateKind = kind;
       throw err;
     }
     try {
@@ -710,13 +726,16 @@ class ZerodhaMcpClient {
       if (this.transport?.sessionId) {
         this.sessionId = this.transport.sessionId;
       }
+      this.rateGate.succeeded(kind);
       this.authFailed = false;
       this.lastError = null;
       return result;
     } catch (err) {
-      if (err.status === 429) {
-        const retrySec = Number(err.retryAfterSec);
-        this.rateLimitedUntil = Date.now() + (retrySec > 0 ? retrySec * 1000 : 60000);
+      // Kite's own 429 can come back inside the MCP reply as a tool error, not as HTTP 429
+      if (err.status === 429 || (err.mcpError && isRateLimitText(err.message))) {
+        err.status = 429;
+        err.rateKind = kind;
+        this.rateGate.rateLimited(kind, err.retryAfterSec);
       }
       if (err.status === 401 || err.status === 403 || isAuthErrorText(err.message)) {
         err.status = err.status || 401;
@@ -1167,10 +1186,7 @@ class ZerodhaMcpClient {
     const merged = {};
     const chunkSize = 400;
     for (let i = 0; i < keys.length; i += chunkSize) {
-      if (i > 0) {
-        // Kite Quote API limit is 1 req/sec; space multi-batch quote fetches safely under it
-        await new Promise(r => setTimeout(r, 1100));
-      }
+      // batches are spaced under Kite's 1 quote request a second by the rate gate in _callTool
       const batch = keys.slice(i, i + chunkSize);
       const res = useGrouped
         ? await this._callTool(['market'], { mode: 'quote', instruments: batch })
@@ -1380,7 +1396,7 @@ class ZerodhaMcpClient {
     const workerCount = Math.min(Math.max(1, concurrency), unique.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < unique.length) {
-        if (this.rateLimitedUntil && Date.now() < this.rateLimitedUntil) break;
+        if (this.rateGate.blockedUntil('historical')) break;
         const sym = unique[cursor++];
         const bars = await this.fetchOneDayCandles(sym, interval, { ttlMs });
         if (bars && bars.length > 0) out.set(sym, bars);
@@ -1475,10 +1491,8 @@ class ZerodhaMcpClient {
       if (this._streamActive && this.isConnected()) {
         const marketOpen = Boolean(getMarketStatus().open);
         const baseDelay = marketOpen ? this.pollIntervalMs : Math.max(this.pollIntervalMs, 60000);
-        const backoffDelay =
-          this.rateLimitedUntil && this.rateLimitedUntil > Date.now()
-            ? this.rateLimitedUntil - Date.now() + 1000
-            : 0;
+        const quoteBlock = this.rateGate.blockedUntil('quote');
+        const backoffDelay = quoteBlock ? quoteBlock - Date.now() + 1000 : 0;
         const delayMs = Math.max(baseDelay, backoffDelay);
         this._streamTimer = setTimeout(() => {
           this._pollStreamOnce().catch(() => {});

@@ -392,6 +392,8 @@ test('ZerodhaMcpClient parses Kite CSV instruments, computes activeFutures, and 
       useMcpInstrumentsOnly: true,
       tokenFile: path.join(tmpDir, 'token.json'),
       instrumentsFile: path.join(tmpDir, 'instruments.json'),
+      // parsing only: the live poll's quote must not wait out Kite's 1 s spacing (zerodha-rate-gate.test.js)
+      rateGaps: { quote: 1, historical: 1, other: 1 },
     });
 
     // CSV parser handles quoted names with commas
