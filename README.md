@@ -82,7 +82,7 @@ Then open **http://localhost:4600** in your browser.
 
 - **`/` or `/app/orderblock` — Order Block Terminal:** Live 218-stock flow funnel, sector & side filters (`All`, `Bullish`, `Bearish`), 3 sort modes, 15m/5m candlestick & Order Block cards, hover inspector, and dark/light theme toggle.
 - **`/app/edge` — Edge Report:** What price did after every live alert — 5/15/30/60-min and close returns, MFE/MAE, and whether T1 or the stop traded first — grouped by confluence, OB status, strength, time of day, type and sector. At the top, **order-block rules over time**: one chart per live rule (see below).
-- **`/app/settings` (or `/settings`) — Settings:** Accessible from the bottom **⚙ Settings** icon in the left sidebar. Configure **Upstox API** credentials (1-Year Analytics Token or OAuth login), **Zerodha Kite MCP**, **Display & Ambient FX**, and **Terminal Rules** (poll interval, Top-N, min confluence signals, OB proximity %, confirm polls, min price, watchlist, and ignore list). The connection badges refresh every 15 s, and the Upstox badge reads **Live feed down** with the reason (e.g. `Upstox refused the live feed (HTTP 403)`) when the token works but the WebSocket does not. **Apply Provider** only switches to a broker that is connected, and a refused save says why.
+- **`/app/settings` (or `/settings`) — Settings:** Accessible from the bottom **⚙ Settings** icon in the left sidebar. Configure **Upstox API** credentials (1-Year Analytics Token or OAuth login), **Zerodha Kite MCP**, **Display & Ambient FX**, and **Terminal Rules** (poll interval, Top-N, min confluence signals, OB proximity %, confirm polls, min price, watchlist, extra stocks without futures, and ignore list). The connection badges refresh every 15 s, and the Upstox badge reads **Live feed down** with the reason (e.g. `Upstox refused the live feed (HTTP 403)`) when the token works but the WebSocket does not. **Apply Provider** only switches to a broker that is connected, and a refused save says why.
 
 ---
 
@@ -223,6 +223,16 @@ OI change and the build-up label on every tile, ticket and hover card come from 
 - **While trading:** current = live OI from the feed. **After the close:** current = the session's official close OI as soon as Upstox publishes it (re-checked hourly until then). The exchange's live OI drifts from the official figure during the day — SWIGGY's December future on 11 Dec 2026 ended at 126,987,150 live vs 100,754,600 official — so the official figure wins once it exists. The hover card says which one it shows (`live` / `NSE close`).
 - **Build-up:** price up + OI up → long build-up · price down + OI up → short build-up · price up + OI down → short covering · price down + OI down → long unwinding.
 - Stocks without futures (e.g. IREDA, IEX) show no OI; their label is inferred from price + CVD and greyed as such.
+
+### Extra stocks without futures (NSE cash market)
+
+The stock list is NSE's F&O stocks (every stock with futures). To follow a cash-market stock that has no futures — e.g. INDRAMEDCO — add it under **Settings → Terminal Rules → Extra stocks without futures** (or `extraSymbols` in `config.json`):
+
+- **Up to 30 symbols**, comma-separated NSE tickers. Each one adds a 1-minute history request per tape refresh, paced through the broker (Zerodha's Kite MCP is the tight one), so the list is capped; a longer save is refused.
+- **Listed while Upstox or Zerodha is connected**, after the F&O list (Tredye's or the broker's), when the broker has an NSE equity instrument for the symbol. Named from that instrument, sector `Other`. Not added to the demo sample.
+- **Same treatment as any stock:** live quotes and WebSocket ticks, the 1-minute tape, order blocks, ranking and charts. With no futures there is no OI: the build-up is inferred from price + CVD and greyed, as for IREDA or IEX.
+- **Settings shows the outcome** under the field: which extras are live now, which the broker has no NSE equity for (a typo or a delisted stock), and which are already in the F&O list.
+- **Watchlist is unchanged:** it still filters the list, so with a watchlist set an extra stock must be in it too.
 
 ### Stale feed warnings
 

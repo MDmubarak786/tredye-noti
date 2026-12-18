@@ -434,6 +434,22 @@ export default function SettingsView() {
               </div>
 
               <div className="field full">
+                <label htmlFor="cfgExtraSymbols">Extra stocks without futures (NSE cash market, up to 30)</label>
+                <input
+                  type="text"
+                  id="cfgExtraSymbols"
+                  name="extraSymbols"
+                  className="control"
+                  placeholder="INDRAMEDCO, IRCTC"
+                  autoCorrect="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  aria-describedby="extraSymbolsHint"
+                />
+                <p id="extraSymbolsHint" className="help-text">Added to the F&amp;O list while Upstox or Zerodha is connected: live price, tape, order blocks and charts. No futures, so no OI (build-up is inferred). Capped at 30: each one adds a history request per tape refresh.<span id="extraSymbolsStatus" /></p>
+              </div>
+
+              <div className="field full">
                 <label htmlFor="cfgIgnore">Ignore Symbols</label>
                 <input
                   type="text"

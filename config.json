@@ -8,6 +8,7 @@
   "minPrice": 0,
   "sectors": [],
   "watchlist": [],
+  "extraSymbols": [],
   "ignoreSymbols": [],
   "soundOnInZone": true,
   "soundOnApproach": true,

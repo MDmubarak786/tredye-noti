@@ -353,6 +353,24 @@
     if (disBtn) disBtn.hidden = !(z.connected || z.hasToken);
   };
 
+  // Under the extra-stocks field: which of the saved extras the last poll listed, and which the
+  // broker has no NSE equity for (a typo, or a delisted stock).
+  const renderExtraStatus = (xu, saved) => {
+    const el = document.getElementById('extraSymbolsStatus');
+    const hint = document.getElementById('extraSymbolsHint');
+    if (!el || !hint) return;
+    const listed = (xu && xu.listed) || [];
+    const missing = (xu && xu.missing) || [];
+    const already = (xu && xu.already) || [];
+    const parts = [];
+    if (listed.length) parts.push(`Live now: ${listed.join(', ')}.`);
+    if (missing.length) parts.push(`Not found on NSE: ${missing.join(', ')}.`);
+    if (already.length) parts.push(`Already in the F&O list: ${already.join(', ')}.`);
+    if (!listed.length && (saved || []).length && !missing.length && !already.length) parts.push('Listed once a broker is connected.');
+    el.textContent = parts.length ? ` ${parts.join(' ')}` : '';
+    hint.className = missing.length ? 'help-text is-err' : 'help-text';
+  };
+
   // The rule fields are filled once (and again after a save), so a status refresh never wipes an
   // edit in progress; inputs=false refreshes only badges and status text.
   let rulesLoaded = false;
@@ -365,6 +383,8 @@
       upstoxSaved = Boolean(u.hasApiKey && u.configured);
       renderUpstoxStatus(u);
       renderZerodhaStatus(st.zerodhaMcp || {}, st.marketProvider || 'upstox', { inputs });
+
+      renderExtraStatus(st.extraUniverse, st.config?.extraSymbols);
 
       if (rulesLoaded && !rules) return;
       rulesLoaded = true;
@@ -380,6 +400,7 @@
       setVal('cfgConfirmPolls', cfg.confirmPolls ?? 2);
       setVal('cfgMinPrice', cfg.minPrice ?? 0);
       setVal('cfgWatchlist', (cfg.watchlist || []).join(', '));
+      setVal('cfgExtraSymbols', (cfg.extraSymbols || []).join(', '));
       setVal('cfgIgnore', (cfg.ignoreSymbols || []).join(', '));
     } catch {
       // Ignore transient load error
@@ -771,6 +792,7 @@
         confirmPolls: Number(document.getElementById('cfgConfirmPolls')?.value || 2),
         minPrice: Number(document.getElementById('cfgMinPrice')?.value || 0),
         watchlist: splitList(document.getElementById('cfgWatchlist')?.value),
+        extraSymbols: splitList(document.getElementById('cfgExtraSymbols')?.value),
         ignoreSymbols: splitList(document.getElementById('cfgIgnore')?.value),
       };
 

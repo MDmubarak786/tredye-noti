@@ -31,6 +31,26 @@ const { createSampleDataset } = require('../../data/sample-fixture');
 const FNO_STOCKS = require('../market/fno-sectors.json');
 const { printDryRunSummary } = require('./dry-run-printer');
 
+// NSE cash-market stocks (no futures) added to the list by the extraSymbols rule. Each one costs a
+// 1-minute history request per tape refresh, paced through the broker (Zerodha's MCP is the tight
+// one), so the list is capped.
+const MAX_EXTRA_SYMBOLS = 30;
+const NSE_SYMBOL_RE = /^[A-Z0-9][A-Z0-9&_.-]{0,19}$/;
+const EXTRA_NOTE_RE = /\s*Plus \d+ cash-market stocks? without futures \(Settings → Extra stocks\): no OI, build-up inferred\.$/;
+
+/** The extraSymbols rule as saved: upper-case, de-duplicated NSE symbols; a 400 for a bad entry or too many. */
+function cleanExtraSymbols(list) {
+  const syms = [...new Set(list.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
+  const bad = syms.filter(s => !NSE_SYMBOL_RE.test(s));
+  if (bad.length) {
+    throw Object.assign(new Error(`extraSymbols: not an NSE symbol: ${bad.join(', ')}`), { status: 400 });
+  }
+  if (syms.length > MAX_EXTRA_SYMBOLS) {
+    throw Object.assign(new Error(`extraSymbols: at most ${MAX_EXTRA_SYMBOLS} stocks (${syms.length} given)`), { status: 400 });
+  }
+  return syms;
+}
+
 class TredyeFlowService {
   constructor(options = {}) {
     const dataBaseDir = options.dbPath ? path.dirname(options.dbPath) : path.join(process.cwd(), 'data');
@@ -100,6 +120,8 @@ class TredyeFlowService {
       // BROKER (the connected broker's F&O list) or SAMPLE; the note says why when it is not TREDYE
       universeSource: null,
       universeNote: null,
+      // the extraSymbols rule as applied on the last poll: listed, not found on NSE, already F&O
+      extraUniverse: { listed: [], missing: [], already: [], max: MAX_EXTRA_SYMBOLS },
       stocksBySymbol: new Map(),
       detailBySymbol: new Map(),
       flowBySymbol: {},
@@ -417,6 +439,7 @@ class TredyeFlowService {
       lastError: this.state.lastError,
       universeSource: this.state.universeSource,
       universeNote: this.state.universeNote,
+      extraUniverse: this.state.extraUniverse,
       lastPollAt: this.state.lastPollAt,
       nextPollAt: this.state.nextPollAt,
       pollCount: this.state.pollCount,
@@ -810,7 +833,23 @@ class TredyeFlowService {
         this.setUniverseSource('SAMPLE', `Demo: ${sample.orderflow.stocks.length} built-in sample stocks.`);
       }
 
-      const stocks = orderflowData?.stocks || [];
+      // the extraSymbols rule: NSE cash-market stocks with no futures, added after the F&O list
+      // (Tredye's or the broker's) while a broker is connected to price them; a list kept from the
+      // last poll drops last poll's extras first, so a stock taken out of the rule leaves the list
+      let stocks = (orderflowData?.stocks || []).filter(s => !s.extra);
+      const extras = !useDemo && broker?.isConnected() && this.state.universeSource !== 'SAMPLE' ? this.extraUniverse(broker, stocks) : [];
+      if (!extras.length) this.state.extraUniverse = { ...this.state.extraUniverse, listed: [] };
+      stocks = [...stocks, ...extras];
+      // a kept list keeps its note too: drop last poll's extras sentence before adding this one's
+      const baseNote = String(this.state.universeNote || '').replace(EXTRA_NOTE_RE, '');
+      const extraNote = extras.length
+        ? `Plus ${extras.length} cash-market stock${extras.length === 1 ? '' : 's'} without futures (Settings → Extra stocks): no OI, build-up inferred.`
+        : '';
+      this.setUniverseSource(this.state.universeSource, [baseNote, extraNote].filter(Boolean).join(' ') || null);
+      // a changed extras list re-subscribes the live feed below, so new stocks tick live too
+      const extraKey = extras.map(s => s.symbol).join(',');
+      const feedListChanged = this.feedExtraKey !== undefined && this.feedExtraKey !== extraKey;
+      this.feedExtraKey = extraKey;
       this.state.orderflowMeta = {
         open: Boolean(orderflowData?.open),
         // a broker-built list has no Tredye timestamp: null keeps every Tredye-dated value off
@@ -834,7 +873,7 @@ class TredyeFlowService {
           if (Object.keys(quotes).length > 0 && this.state.universeSource !== 'SAMPLE') {
             this.state.sourceMode = tags.live;
           }
-          if (!this.dryRun && !broker.wsConnected) {
+          if (!this.dryRun && (!broker.wsConnected || feedListChanged)) {
             this.ensureUpstoxWebSocket(stocks.map(s => s.symbol)).catch(() => {});
           }
         } catch (err) {
@@ -1049,6 +1088,7 @@ class TredyeFlowService {
     num('minPrice', 0, Infinity);
     if (Array.isArray(partial.sectors)) clean.sectors = partial.sectors.map(s => String(s).trim()).filter(Boolean);
     if (Array.isArray(partial.watchlist)) clean.watchlist = partial.watchlist.map(s => String(s).trim().toUpperCase()).filter(Boolean);
+    if (Array.isArray(partial.extraSymbols)) clean.extraSymbols = cleanExtraSymbols(partial.extraSymbols);
     if (Array.isArray(partial.ignoreSymbols)) clean.ignoreSymbols = partial.ignoreSymbols.map(s => String(s).trim().toUpperCase()).filter(Boolean);
     if (partial.soundOnInZone !== undefined) clean.soundOnInZone = Boolean(partial.soundOnInZone);
     if (partial.soundOnApproach !== undefined) clean.soundOnApproach = Boolean(partial.soundOnApproach);
@@ -1270,6 +1310,49 @@ class TredyeFlowService {
           listSrc: 'BROKER',
         });
       });
+  }
+
+  /**
+   * The extraSymbols rule's stocks (NSE cash market, no futures, e.g. INDRAMEDCO), to append after
+   * the F&O list `base`: each one the broker has an NSE equity instrument for, named from that
+   * instrument (or fno-sectors.json), sector Other unless known. Priced, taped and charted like a
+   * broker-listed stock; with no futures, OI stays empty and build-up is inferred (as for IREDA).
+   * A stock already in `base` is skipped; at most MAX_EXTRA_SYMBOLS. Records the outcome in
+   * state.extraUniverse: listed, missing (not an NSE equity on this broker), already (in the F&O list).
+   */
+  extraUniverse(broker, base) {
+    const wanted = (this.config.extraSymbols || []).slice(0, MAX_EXTRA_SYMBOLS);
+    const have = new Set(base.map(s => s.symbol));
+    const instruments = broker?.instrumentBySymbol instanceof Map ? broker.instrumentBySymbol : new Map();
+    const out = [];
+    const missing = [];
+    const already = [];
+    for (const symbol of wanted) {
+      if (have.has(symbol)) {
+        already.push(symbol);
+        continue;
+      }
+      const inst = instruments.get(symbol);
+      // a full instrument list without the symbol: no such NSE equity. A partial one (Zerodha
+      // resolving symbols through MCP one at a time) lets the broker's own key and quote decide.
+      if (!inst && (instruments.size > 100 || !broker.getInstrumentKey?.(symbol))) {
+        missing.push(symbol);
+        continue;
+      }
+      const prev = this.state.stocksBySymbol.get(symbol);
+      const known = FNO_STOCKS[symbol];
+      out.push(
+        Object.assign(prev?.extra ? prev : { symbol }, {
+          name: known?.name || inst?.name || symbol,
+          sector: known?.sector || 'Other',
+          listSrc: 'BROKER',
+          extra: true,
+        })
+      );
+      have.add(symbol);
+    }
+    this.state.extraUniverse = { listed: out.map(s => s.symbol), missing, already, max: MAX_EXTRA_SYMBOLS };
+    return out;
   }
 
   /** Turnover (₹ crore, volume × VWAP) for broker-listed stocks, which have no Tredye `tv`; it weights the sector averages. */
@@ -1662,4 +1745,4 @@ class TredyeFlowService {
   }
 }
 
-module.exports = { TredyeFlowService };
+module.exports = { TredyeFlowService, MAX_EXTRA_SYMBOLS, cleanExtraSymbols };

@@ -415,6 +415,22 @@
           </div>
 
           <div class="field full">
+            <label for="cfgExtraSymbols">Extra stocks without futures (NSE cash market, up to 30)</label>
+            <input
+              type="text"
+              id="cfgExtraSymbols"
+              name="extraSymbols"
+              class="control"
+              placeholder="INDRAMEDCO, IRCTC"
+              autocorrect="off"
+              autocapitalize="characters"
+              spellcheck="false"
+              aria-describedby="extraSymbolsHint"
+            >
+            <p id="extraSymbolsHint" class="help-text">Added to the F&amp;O list while Upstox or Zerodha is connected: live price, tape, order blocks and charts. No futures, so no OI (build-up is inferred). Capped at 30: each one adds a history request per tape refresh.<span id="extraSymbolsStatus"></span></p>
+          </div>
+
+          <div class="field full">
             <label for="cfgIgnore">Ignore Symbols</label>
             <input
               type="text"

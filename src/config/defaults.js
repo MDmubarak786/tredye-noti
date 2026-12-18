@@ -17,6 +17,7 @@ function loadDefaultConfig(cfgPath = path.join(process.cwd(), 'config.json')) {
       minPrice: 0,
       sectors: [],
       watchlist: [],
+      extraSymbols: [],
       ignoreSymbols: [],
       soundOnInZone: true,
       soundOnApproach: true,
